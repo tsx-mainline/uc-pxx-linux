@@ -442,12 +442,14 @@ BOTH_SLOT_INITRAMFS = (
 )
 
 
-# The two binaries of uc-pxx-boot-tools 0.2.0 that are not in this repository:
+# The two binaries of uc-pxx-boot-tools that are not in this repository:
 # uc-pxx-bootctl (built from tools/uc-pxx-bootctl/uc-pxx-bootctl.c, the pin of
-# the recipe; NOT yet in the safety rules) and uc-pxx-update-boot (tsx-aports,
-# the RULES pin). The exact list of boot-control.sha256 in that package.
+# the recipe) and uc-pxx-update-boot (tsx-aports; from 0.2.3 the flavor-aware
+# tool that rootfs/overlay/usr/sbin/uc-pxx-post-update pins as TOOL_SHA, so a
+# payload of this commit needs uc-pxx-boot-tools 0.2.3). The exact list of
+# boot-control.sha256 in that package.
 BOTH_SLOT_BOOTCTL_SHA256 = "11c2afcd0272f9c989f9825074186a2341d0a33a34e0fe9ebf92cf0081f9efa7"
-UPDATE_BOOT_SHA256 = "4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703"
+UPDATE_BOOT_SHA256 = "b7e9304cd17b01b636e7120fdb40bc167e67eea0b64a441e1062d72a836b9ddc"
 BOTH_SLOT_LIST = ("/usr/sbin/uc-pxx-bootctl", "/etc/uc-pxx-mark-boot.sh", "/etc/init.d/uc-pxx-boot-ok",
                   "/usr/sbin/uc-pxx-flash-boot", "/usr/sbin/uc-pxx-arm-slot", "/usr/sbin/uc-pxx-update-boot",
                   "/usr/sbin/uc-pxx-post-update", "/usr/sbin/uc-pxx-slot")

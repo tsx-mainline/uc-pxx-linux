@@ -17,8 +17,8 @@ At every step at least one slot must stay bootable.
 | `uc-pxx-flash-boot` | `/usr/sbin/uc-pxx-flash-boot` | Sets slot A to "trying", writes `boot_a` and checks the data |
 | `uc-pxx-arm-slot` | `/usr/sbin/uc-pxx-arm-slot` | Sets slot A to "trying" before an update changes `system_a` or `boot_a` |
 | `uc-pxx-slot` | `/usr/sbin/uc-pxx-slot` | Prints the slot that U-Boot started (`a` or `b`), from `androidboot.slot_suffix` in `/proc/device-tree/chosen/u-boot,bootargs`. Exit 1 on a RAM boot (no such property), exit 2 on none or more than one such word or another value. Writes nothing |
-| `uc-pxx-update-boot` | `/usr/sbin/uc-pxx-update-boot` | Package `uc-pxx-boot-tools` (tsx-aports). Puts the stock resource of `boot_b` into the image of `uc-pxx-kernel-lts` and writes `boot_a` through `uc-pxx-arm-slot` and `uc-pxx-flash-boot`. See below |
-| `uc-pxx-post-update` | `/usr/sbin/uc-pxx-post-update` | The board step of `tsx-autoupdate` after an install: checks the reviewed files, runs `uc-pxx-arm-slot` and `uc-pxx-update-boot write --yes`, and checks the A/B state. See "Kernel updates" |
+| `uc-pxx-update-boot` | `/usr/sbin/uc-pxx-update-boot` | Package `uc-pxx-boot-tools` (tsx-aports). Puts the stock resource of `boot_b` into the image of the selected kernel flavor (`uc-pxx-kernel-lts` or `uc-pxx-kernel-stable`) and writes `boot_a` through `uc-pxx-arm-slot` and `uc-pxx-flash-boot`. See below |
+| `uc-pxx-post-update` | `/usr/sbin/uc-pxx-post-update` | The board step of `tsx-autoupdate` after an install: checks the reviewed files and the kernel flavor, runs `uc-pxx-arm-slot` and `uc-pxx-update-boot write --yes`, and checks the A/B state. See "Kernel updates" |
 
 The service `uc-pxx-boot-ok` starts `uc-pxx-mark-boot` in the background.
 The sources are in this repository:
@@ -136,18 +136,26 @@ image uses up its tries, and U-Boot falls back to slot B.
 ### uc-pxx-update-boot
 
 The tool is in the package `uc-pxx-boot-tools` of tsx-aports, not in this
-repository. Its review gave GO in round 2 for the sha256
-`4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703`. The
-package pins this sha256, and the safety rules of the unit list it as an
-approved caller. Any other sha256 needs a new review.
+repository. Up to `uc-pxx-boot-tools` 0.2.0 it has the sha256
+`4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703` (LTS
+only; its review gave GO in round 2). From 0.2.3 it is the flavor-aware tool
+with the sha256
+`b7e9304cd17b01b636e7120fdb40bc167e67eea0b64a441e1062d72a836b9ddc`. The
+package pins the sha256, `uc-pxx-post-update` checks it (`TOOL_SHA`), and the
+safety rules of the unit must list it as an approved caller before it runs on
+a unit. Any other sha256 needs a new review.
 
-The kernel package ships `/boot/uc-pxx-lts.img` without a resource. The
-tool adds the resource:
+The kernel packages ship `/boot/uc-pxx-lts.img` and `/boot/uc-pxx-stable.img`
+without a resource. The tool takes the image of the flavor that
+`KERNEL_FLAVOR` selects (see "Kernel flavors") and adds the resource:
 
 - `uc-pxx-update-boot write` takes the resource from `boot_b`, puts it into
   the image and writes `boot_a` through `uc-pxx-arm-slot` and
   `uc-pxx-flash-boot`. It opens the block devices read only. It accepts only
   the stock resource (see "The boot image rule").
+- `uc-pxx-update-boot flavor` checks `KERNEL_FLAVOR` and shows the flavor and
+  the image that a write uses. It reads only `/data/tsx/panel.conf` and
+  `/boot`. `status`, `check` and `write` show the flavor too.
 - `uc-pxx-update-boot extract BOOTIMG OUT` and `assemble TEMPLATE RES OUT`
   work offline, on files. They touch no device. A host installer can use
   them on a dump of `boot_b`.
@@ -196,16 +204,20 @@ nothing itself. In this order it:
 
 1. Checks the reviewed files: `sha256sum -c
    /usr/share/uc-pxx/boot-control.sha256`, and the sha256 of
-   `uc-pxx-update-boot` must be the reviewed
-   `4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703`. A
+   `uc-pxx-update-boot` must be the reviewed one (`TOOL_SHA`, from 0.2.3
+   `b7e9304cd17b01b636e7120fdb40bc167e67eea0b64a441e1062d72a836b9ddc`). A
    mismatch gives 41, and nothing is armed or written.
-2. Runs `uc-pxx-arm-slot`, always. So slot A is "trying" {15,7,0} also when
+2. Checks the kernel flavor: `uc-pxx-update-boot flavor`. `KERNEL_FLAVOR`
+   must be `lts`, `stable` or empty. Any other value gives 1, and nothing is
+   armed or written.
+3. Runs `uc-pxx-arm-slot`, always. So slot A is "trying" {15,7,0} also when
    `boot_a` already holds the image (for example after a plain `apk
    upgrade`), and a restart after the step keeps the fallback.
-3. Runs `uc-pxx-update-boot write --yes`. When `boot_a` already holds the
-   image of the kernel package, the tool writes nothing and exits with 0. So
-   the step runs after every install and is safe to run again.
-4. Checks the A/B state with `uc-pxx-bootctl status` (read only).
+4. Runs `uc-pxx-update-boot write --yes`. It writes the image of the selected
+   flavor. When `boot_a` already holds that image, the tool writes nothing
+   and exits with 0. So the step runs after every install and is safe to run
+   again.
+5. Checks the A/B state with `uc-pxx-bootctl status` (read only).
    It must show slot A "trying" {15,7,0}, slot B "successful" with priority
    1 to 14, and `libavb-would-boot: a`. A bad kernel then uses up the tries,
    and U-Boot falls back to slot B.
@@ -221,6 +233,7 @@ The status of the step decides what `tsx-autoupdate` does:
 |---|---|---|---|
 | All good | 0 | `boot_a` holds the kernel of the package, slot A trying | Restart by the restart rule. U-Boot starts the new kernel with 7 tries |
 | A reviewed file changed | 41 | Nothing armed or written | No restart. Held for a person |
+| `KERNEL_FLAVOR` is not `lts`, `stable` or empty | 1 | Nothing armed or written | No restart. The next install tries again. Set `KERNEL_FLAVOR` first |
 | `uc-pxx-arm-slot` exits 1, `uc-pxx-bootctl status` reads a valid state | 1 | Nothing written | No restart. The next install tries again. A hold stays a hold |
 | `uc-pxx-arm-slot` exits 1, `uc-pxx-bootctl status` fails (an invalid or unknown sector) | 40 | Nothing written. A restart may fail closed | No restart. Held for a person |
 | `uc-pxx-arm-slot` exits N (not 0 or 1) | 1N (13 = the A/B state is unknown) | Nothing written | No restart. Held for a person |
@@ -278,6 +291,69 @@ The installer runs on Android in slot B, where the eMMC has another device
 name. `uc-pxx-bootctl` uses `/dev/mmcblk0`, so it does not work there. The
 installer needs its own reviewed way to arm slot A.
 
+### Kernel flavors
+
+The panel has two kernel flavors (see [kernel.md](kernel.md)):
+
+| Flavor | Package | Image |
+|---|---|---|
+| `lts` (the default) | `uc-pxx-kernel-lts` | `/boot/uc-pxx-lts.img` |
+| `stable` | `uc-pxx-kernel-stable` | `/boot/uc-pxx-stable.img` |
+
+`uc-pxx-kernel-lts` is always installed (`uc-pxx-board` depends on it), and
+the installer installs only LTS. `uc-pxx-kernel-stable` is installed only
+when a person adds it. Both packages install side by side: each has its own
+image, module tree and release file.
+
+`KERNEL_FLAVOR` of `tsx-config` (in `/data/tsx/panel.conf`, also on the setup
+page) selects the image that `uc-pxx-update-boot` writes into `boot_a`:
+
+- not set or empty: `lts`
+- `lts` or `stable`: that flavor
+- any other value: refused. `uc-pxx-post-update` stops before the arm with
+  status 1, and nothing is armed or written
+- `stable` while `/boot/uc-pxx-stable.img` does not exist (the package is not
+  installed): the tool uses the LTS image and says so. It never uses the
+  stable image unless `KERNEL_FLAVOR` is `stable`
+
+The image of either flavor gets the same checks (the model, the stock
+resource, the build token, the size). A switch is a kernel update like any
+other: it goes through the update rule above. Slot A is armed first, the
+write is read back, and the restart starts the new kernel with 7 tries. Slot
+B is not changed. It keeps its own kernel and stays the fallback. A kernel
+that does not boot uses up its tries, and U-Boot starts slot B.
+
+To switch to `stable`:
+
+1. `tsx-config set KERNEL_FLAVOR stable` (or the setup page).
+2. Add the package to `/etc/apk/world`, so that the next update installs
+   it: `echo uc-pxx-kernel-stable >> /etc/apk/world`. Do not use `apk add`:
+   it installs at once, outside `tsx-autoupdate`.
+3. Install from Home Assistant, or run `tsx-autoupdate now`. The check lists
+   `uc-pxx-kernel-stable` as a new package. The install arms slot A, installs
+   the package, writes the stable image into `boot_a` (`uc-pxx-post-update`)
+   and restarts. After a healthy boot the hook marks slot A.
+
+To switch back to `lts`:
+
+1. `tsx-config set KERNEL_FLAVOR lts` (or the setup page).
+   `tsx-autoupdate status` then shows `boot: boot_a does not hold the kernel
+   of the package`.
+2. Run `tsx-autoupdate post-update` (it arms slot A and writes the LTS
+   image), then restart (Install, or `reboot`). The next install of any
+   package does the same step.
+3. To remove the stable package, delete its line in `/etc/apk/world`. The
+   next install removes it.
+
+While `uc-pxx-kernel-stable` is installed, an upgrade of it is a kernel
+update for the restart rule of `tsx-autoupdate`, also with `KERNEL_FLAVOR`
+`lts`: the step arms slot A, finds the LTS image in `boot_a`, writes nothing,
+and the panel restarts into the same kernel.
+
+`/data` is shared by both slots, so `KERNEL_FLAVOR` is too. A slot without
+the stable package writes LTS (the fallback above). In a boot of slot B
+the step writes nothing (the slot-A guard of the wrappers).
+
 ## The boot image rule
 
 Every `boot_a` image must carry the stock resource, with the sha256
@@ -288,7 +364,7 @@ counted before that point. A bad resource can hang U-Boot at every reset, and
 then slot B is never tried. `uc-pxx-flash-boot` does not check the resource.
 So check it before each write: read the header, then compute the sha256 of
 the `second` part. Never write an image without a resource, for example
-`/boot/uc-pxx-lts.img` as the package ships it.
+`/boot/uc-pxx-lts.img` or `/boot/uc-pxx-stable.img` as the packages ship them.
 
 ## The flash rule
 

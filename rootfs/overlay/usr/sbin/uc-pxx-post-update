@@ -1,21 +1,24 @@
 #!/bin/sh
 # uc-pxx-post-update — the board step of tsx-autoupdate after apk upgrade (board.sh tsx_board_post_update runs
-# it, also `tsx-autoupdate post-update` by hand). It puts the kernel of the package uc-pxx-kernel-lts into
-# boot_a and says if a restart is safe. It writes nothing itself: it only runs the reviewed programs.
+# it, also `tsx-autoupdate post-update` by hand). It puts the kernel of the selected flavor (KERNEL_FLAVOR of
+# tsx-config: lts, the default, from uc-pxx-kernel-lts, or stable from uc-pxx-kernel-stable) into boot_a and
+# says if a restart is safe. It writes nothing itself: it only runs the reviewed programs.
 #   1. Check the reviewed files: sha256sum -c /usr/share/uc-pxx/boot-control.sha256, and the sha256 of
 #      uc-pxx-update-boot must be the reviewed one (TOOL_SHA). Else nothing is armed or written.
-#   2. uc-pxx-arm-slot: slot A to "trying" {15,7,0}, always (also when boot_a already holds the image), so a
+#   2. The kernel flavor (read only): uc-pxx-update-boot flavor. KERNEL_FLAVOR must be lts, stable or empty.
+#      Else nothing is armed or written.
+#   3. uc-pxx-arm-slot: slot A to "trying" {15,7,0}, always (also when boot_a already holds the image), so a
 #      restart after this step keeps the fallback to slot B.
-#   3. uc-pxx-update-boot write --yes: writes boot_a through uc-pxx-arm-slot and uc-pxx-flash-boot, or writes
-#      nothing when boot_a already holds the image of the package.
-#   4. The restart check (read only): uc-pxx-bootctl status must show A{prio 15 tries 7 succ 0}, B successful
+#   4. uc-pxx-update-boot write --yes: writes the image of the flavor into boot_a through uc-pxx-arm-slot and
+#      uc-pxx-flash-boot, or writes nothing when boot_a already holds it.
+#   5. The restart check (read only): uc-pxx-bootctl status must show A{prio 15 tries 7 succ 0}, B successful
 #      with priority 1 to 14, and libavb-would-boot: a.
 # Each uc-pxx-bootctl status runs under timeout -s KILL 30: tsx-autoupdate ignores SIGTERM around this script,
 # and an ignored signal is inherited, so a plain timeout (SIGTERM) could not stop a read that hangs.
 # Exit (the rule of tsx-autoupdate: 0 restart, 1 try again later, other = hold for a person):
 #   0   boot_a holds the kernel of the package and the restart check passed
-#   1   nothing was written: uc-pxx-arm-slot refused (its 1) and uc-pxx-bootctl status still reads a valid
-#       A/B state, or the tool exited 1 or 11
+#   1   nothing was written: the flavor check failed (nothing armed either), uc-pxx-arm-slot refused (its 1)
+#       and uc-pxx-bootctl status still reads a valid A/B state, or the tool exited 1 or 11
 #   1N  uc-pxx-arm-slot exited with N (N is not 0 or 1; 13 = the A/B state is unknown)
 #   N   any other status N of uc-pxx-update-boot (13, 2N, 29, 30, 2, 127 ...): see its header
 #   40  the restart check failed, or uc-pxx-arm-slot refused and the A/B state cannot be read (an invalid or
@@ -23,8 +26,9 @@
 #   41  a reviewed file has another sha256: nothing was armed or written
 set -u
 LIST=/usr/share/uc-pxx/boot-control.sha256 ARM=/usr/sbin/uc-pxx-arm-slot TOOL=/usr/sbin/uc-pxx-update-boot BOOTCTL=/usr/sbin/uc-pxx-bootctl
-# uc-pxx-update-boot as reviewed (UPDATE-BOOT-REVIEW round 2). A new sha256 needs a new review.
-TOOL_SHA=4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703
+# uc-pxx-update-boot as reviewed (the flavor-aware tool, KERNEL-FLAVOR-SWITCH review). A new sha256 needs a new
+# review.
+TOOL_SHA=b7e9304cd17b01b636e7120fdb40bc167e67eea0b64a441e1062d72a836b9ddc
 
 say() { echo "uc-pxx-post-update: $*"; echo "uc-pxx-post-update: $*" > /dev/kmsg 2>/dev/null; return 0; }
 
@@ -39,7 +43,13 @@ if [ "$got" != "$TOOL_SHA" ]; then
 	exit 41
 fi
 
-# 2. arm slot A
+# 2. the kernel flavor: an unknown KERNEL_FLAVOR stops the step before the arm
+if ! "$TOOL" flavor; then
+	say "the kernel flavor check failed (see above). Nothing armed or written. The running kernel stays. Set KERNEL_FLAVOR to lts or stable (tsx-config set KERNEL_FLAVOR lts), then try again."
+	exit 1
+fi
+
+# 3. arm slot A
 "$ARM"
 rc=$?
 case $rc in
@@ -62,7 +72,7 @@ case $rc in
 	exit $((10 + rc));;
 esac
 
-# 3. write boot_a (or nothing, when it already holds the image)
+# 4. write boot_a (or nothing, when it already holds the image)
 "$TOOL" write --yes
 rc=$?
 case $rc in
@@ -75,7 +85,7 @@ case $rc in
 	exit "$rc";;
 esac
 
-# 4. the restart check
+# 5. the restart check
 st=$(timeout -s KILL 30 "$BOOTCTL" status 2>&1)
 rc=$?
 ok=0

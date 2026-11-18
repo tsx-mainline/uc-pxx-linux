@@ -7,9 +7,10 @@
 #     uc-pxx-arm-slot, uc-pxx-update-boot and uc-pxx-bootctl, and a made-up
 #     list of the reviewed files
 #   - a fake apk, and stubs for reboot, rc-service, curl and hostname
-#   - the order of the calls: arm, apk upgrade, write of boot_a, A/B check,
-#     restart. No restart after a failed write. A new try, a hold and the
-#     command tsx-autoupdate post-update.
+#   - the order of the calls: arm, apk upgrade, the flavor check, arm, write
+#     of boot_a, A/B check, restart. No restart after a failed write or a
+#     failed flavor check. A new try, a hold and the command tsx-autoupdate
+#     post-update.
 # The test never runs as root: a reboot stub that a shell ignores (a busybox
 # that prefers its own applets) must not restart the host.
 set -u
@@ -40,7 +41,9 @@ stub() {  # stub NAME LINE EXIT_CODE_FILE [LIST]: LIST is the file of the call l
 	chmod +x "$T/bin/$1"
 }
 stub arm-slot ARM "$T/arm.rc"
-stub update-boot UB "$T/ub.rc"
+# uc-pxx-update-boot: "flavor" writes FL (exit status from fl.rc), every other call UB (ub.rc)
+printf '#!/bin/sh\nif [ "$1" = flavor ]; then echo FL >> "%s/order"; echo "update-boot-stub $*"; exit "$(cat "%s/fl.rc" 2>/dev/null || echo 0)"; fi\necho UB >> "%s/order"\necho "update-boot-stub $*"\nrc=$(cat "%s/ub.rc" 2>/dev/null)\nexit "${rc:-0}"\n' "$T" "$T" "$T" "$T" > "$T/bin/update-boot"
+chmod +x "$T/bin/update-boot"
 stub reboot REBOOT /dev/null
 for c in rc-service curl hostname; do stub "$c" "$c" /dev/null other; done
 printf '#!/bin/sh\necho BC >> "%s/order"\n[ "$1" = status ] || exit 9\ncat "%s/ab.txt"\nrc=$(cat "%s/bc.rc" 2>/dev/null)\nexit "${rc:-0}"\n' "$T" "$T" "$T" > "$T/bin/bootctl"
@@ -94,42 +97,42 @@ start() {
 	rm -rf "$T/state" "$T/run" "$T/order" "$T/log"
 	echo "boot-$$-$1" > "$T/bootid"
 	printf '(1/1) Upgrading uc-pxx-kernel-lts (6.18.54_git20261025-r0 -> 6.18.54_git20261025-r1)\n' > "$T/sim.txt"
-	echo 0 > "$T/arm.rc"; echo 0 > "$T/apk.rc"; echo "$1" > "$T/ub.rc"; echo 0 > "$T/bc.rc"
+	echo 0 > "$T/arm.rc"; echo 0 > "$T/apk.rc"; echo "$1" > "$T/ub.rc"; echo 0 > "$T/bc.rc"; echo 0 > "$T/fl.rc"
 	printf '%s\n' "$TRYING" > "$T/ab.txt"
 }
 
 echo "== a kernel update: arm, apk upgrade, arm, write boot_a, check, restart =="
 start 0
 run now >/dev/null
-eq "$(order)" "ARM APK ARM UB BC REBOOT" "the order of the calls"
+eq "$(order)" "ARM APK FL ARM UB BC REBOOT" "the order of the calls"
 eq "$(field post_update)/$(field last_result)" "/ok" "nothing open, last_result ok"
 grep -q 'update-boot-stub write --yes' "$T/log" && ok "the output of uc-pxx-update-boot is in the log" || bad "no output of uc-pxx-update-boot in the log"
 
 echo "== the tool exits 1: no restart, Install tries again =="
 start 1
 run now >/dev/null
-eq "$(order)" "ARM APK ARM UB" "no A/B check and no restart after status 1"
+eq "$(order)" "ARM APK FL ARM UB" "no A/B check and no restart after status 1"
 eq "$(field post_update)/$(field last_result)" "retry 1/post-update hook rc=1" "retry state"
 : > "$T/order"; echo 11 > "$T/ub.rc"
 run now >/dev/null
-eq "$(order)" "ARM UB" "a new try runs only uc-pxx-post-update: arm, then the tool (11)"
+eq "$(order)" "FL ARM UB" "a new try runs only uc-pxx-post-update: arm, then the tool (11)"
 eq "$(field post_update)" "retry 1" "11 is a retry too"
 : > "$T/order"; echo 0 > "$T/ub.rc"
 run now >/dev/null
-eq "$(order)" "ARM UB BC REBOOT" "the new try works: arm, write, check, restart"
+eq "$(order)" "FL ARM UB BC REBOOT" "the new try works: arm, write, check, restart"
 eq "$(field post_update)" "" "nothing open after the new try"
 
 echo "== the tool exits 21 (boot_a may be partial): held =="
 start 21
 run now >/dev/null
-eq "$(order)" "ARM APK ARM UB" "no restart after 21"
+eq "$(order)" "ARM APK FL ARM UB" "no restart after 21"
 eq "$(field post_update)" "hold 21" "held"
 : > "$T/order"; echo 0 > "$T/ub.rc"
 printf '(1/1) Upgrading uc-pxx-board (0.1.0-r1 -> 0.1.0-r2)\n' > "$T/sim.txt"
 run now >/dev/null
 eq "$(order)" "" "Install while held: no arm, no apk upgrade, no write, no restart"
 out=$(run post-update); rc=$?
-eq "$rc/$(order)" "0/ARM UB BC" "post-update by hand: arm, the tool and the check, no restart"
+eq "$rc/$(order)" "0/FL ARM UB BC" "post-update by hand: arm, the tool and the check, no restart"
 case $out in *"update-boot-stub write --yes"*) ok "post-update shows the output of the tool";; *) bad "post-update output: $out";; esac
 eq "$(field post_update)/$(field restart_required)" "/1" "the hold ended, restart required"
 : > "$T/order"; : > "$T/sim.txt"
@@ -140,7 +143,7 @@ echo "== the other statuses of the tool hold =="
 for rc in 13 23 24 29 30; do
 	start "$rc"
 	run now >/dev/null
-	eq "$(order)/$(field post_update)" "ARM APK ARM UB/hold $rc" "tool $rc: no restart, held"
+	eq "$(order)/$(field post_update)" "ARM APK FL ARM UB/hold $rc" "tool $rc: no restart, held"
 done
 
 echo "== hold 24 (boot_a new, slot A not re-armed): post-update re-arms and the restart keeps the fallback =="
@@ -151,7 +154,7 @@ eq "$(field post_update)" "hold 24" "held with 24"
 # the stub arm-slot does not change ab.txt, so set the state that a real arm leaves
 : > "$T/order"; echo 0 > "$T/ub.rc"; printf '%s\n' "$TRYING" > "$T/ab.txt"
 out=$(run post-update); rc=$?
-eq "$rc/$(order)/$(field post_update)" "0/ARM UB BC/" "post-update: arm first, the tool is a no-op, the check passes"
+eq "$rc/$(order)/$(field post_update)" "0/FL ARM UB BC/" "post-update: arm first, the tool is a no-op, the check passes"
 
 echo "== C14b: hold 13, then post-update with an arm that refuses =="
 start 13
@@ -160,21 +163,33 @@ eq "$(field post_update)" "hold 13" "held with 13"
 # the arm refuses and the A/B state reads as valid: the step exits 1, the hold stays
 : > "$T/order"; echo 1 > "$T/arm.rc"
 run post-update >/dev/null 2>&1
-eq "$(order)/$(field post_update)/$(cat "$T/run/restart-block" 2>/dev/null)" "ARM BC/hold 13/hold 13" "arm 1, valid A/B state: the hold 13 and the block stay"
+eq "$(order)/$(field post_update)/$(cat "$T/run/restart-block" 2>/dev/null)" "FL ARM BC/hold 13/hold 13" "arm 1, valid A/B state: the hold 13 and the block stay"
 # the arm refuses and uc-pxx-bootctl status fails too (an invalid sector): 40, still held
 : > "$T/order"; echo 1 > "$T/bc.rc"
 run post-update >/dev/null 2>&1
-eq "$(order)/$(field post_update)/$(cat "$T/run/restart-block" 2>/dev/null)" "ARM BC/hold 40/hold 40" "arm 1, unreadable A/B state: hold 40, the block stays"
+eq "$(order)/$(field post_update)/$(cat "$T/run/restart-block" 2>/dev/null)" "FL ARM BC/hold 40/hold 40" "arm 1, unreadable A/B state: hold 40, the block stays"
 echo 0 > "$T/arm.rc"; echo 0 > "$T/bc.rc"; echo 0 > "$T/ub.rc"; : > "$T/order"
 run post-update >/dev/null 2>&1
-eq "$(order)/$(field post_update)" "ARM UB BC/" "a good post-update ends the hold"
+eq "$(order)/$(field post_update)" "FL ARM UB BC/" "a good post-update ends the hold"
 [ -e "$T/run/restart-block" ] && bad "the block stays after the hold ended" || ok "the block is gone after the hold ended"
+
+echo "== the flavor check fails (KERNEL_FLAVOR not lts, stable or empty): no arm, no write, no restart =="
+start 0
+echo 1 > "$T/fl.rc"
+run now >/dev/null
+eq "$(order)/$(field post_update)/$(field last_result)" "ARM APK FL/retry 1/post-update hook rc=1" "after the upgrade: the flavor check only, retry 1"
+: > "$T/order"
+out=$(run post-update); rc=$?
+eq "$rc/$(order)/$(field post_update)" "1/FL/retry 1" "post-update by hand: 1, no arm, no write"
+echo 0 > "$T/fl.rc"; : > "$T/order"
+run now >/dev/null
+eq "$(order)/$(field post_update)" "FL ARM UB BC REBOOT/" "the setting fixed: the next Install runs the step and restarts"
 
 echo "== the A/B state does not allow a restart: held (40) =="
 start 0
 printf '%s\n' "$GOOD" > "$T/ab.txt"
 run now >/dev/null
-eq "$(order)/$(field post_update)" "ARM APK ARM UB BC/hold 40" "slot A successful after the write: no restart"
+eq "$(order)/$(field post_update)" "ARM APK FL ARM UB BC/hold 40" "slot A successful after the write: no restart"
 
 echo "== a changed reviewed file: held (41), nothing armed or written after the upgrade =="
 start 0
@@ -199,7 +214,7 @@ eq "$(order)" "" "Install while another run holds the lock: nothing runs"
 grep -q 'another tsx-autoupdate run is active' "$T/log" && ok "the skip is in the log" || bad "no log line for the skip"
 wait "$LP"
 run now >/dev/null
-eq "$(order)" "ARM APK ARM UB BC REBOOT" "after the lock is free: the install runs"
+eq "$(order)" "ARM APK FL ARM UB BC REBOOT" "after the lock is free: the install runs"
 
 echo "$N passed, $F failed"
 [ "$F" = 0 ]
