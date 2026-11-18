@@ -613,7 +613,9 @@ STEP2_INST_PATH=usr/libexec/uc-pxx-step2/uc-pxx-bootctl-inst
 # mainline-rc-10c: 56066141... (5374076 bytes) of uc-pxx-installer mainline-rc-10c-int ca67d02
 # (ci/build-step2.sh; its clone gate holds the three 0.2.0-rc10c profiles of the RC-10c stage-1 refs
 # (uc-pxx-linux 979c4b0) and the pin of uc-pxx-provision 8b22b4e0...). It replaces 86d305ec... of RC-10b above.
-STEP2_BIN_SHA256=5606614169004eb13a99551c75d07893dd6479ad61bbdcf917a21ae77b7e5aa1
+# mainline-rc-10d STAGE 1 (NOT FOR DEVICE): the stand-in ffb505fa... (the interim build of
+# uc-pxx-installer mainline-rc-10d 6ae9ac6, the RC-10c gate data); the stage-2 commit pins the release build.
+STEP2_BIN_SHA256=ffb505fa8f77af712f172e1fd45338e142c7dd80dd121d6be0e739064b81a9f4
 STEP2_BIN_PATH=usr/libexec/uc-pxx-step2/uc-pxx-step2
 STEP2_DATA_SHA256=9162c65df08ac5577e38a2fe124d8cb1434b9b2bcfe787d6fba76055b8006791
 STEP2_DATA_PATH=usr/sbin/uc-pxx-data-migrate

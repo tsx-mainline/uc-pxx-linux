@@ -460,7 +460,7 @@ STEP2_MARKER = "etc/tsx/step2-bootctl-inst"
 STEP2_SET = {
     "usr/libexec/uc-pxx-step2": ("dir", 0o700),
     "usr/libexec/uc-pxx-step2/uc-pxx-bootctl-inst": ("20aa6bc5d2146faace461eec0b50f741c681b3c58827788b9b806d9444b00203", 0o700),
-    "usr/libexec/uc-pxx-step2/uc-pxx-step2": ("5606614169004eb13a99551c75d07893dd6479ad61bbdcf917a21ae77b7e5aa1", 0o700),  # mainline-rc-10c-int ca67d02
+    "usr/libexec/uc-pxx-step2/uc-pxx-step2": ("ffb505fa8f77af712f172e1fd45338e142c7dd80dd121d6be0e739064b81a9f4", 0o700),  # mainline-rc-10d 6ae9ac6 STAGE 1 stand-in (NOT FOR DEVICE)
     "etc/init.d/uc-pxx-step2": ("src:rootfs/step2/init.d/uc-pxx-step2", 0o755),
     "etc/conf.d/uc-pxx-step2": ("src:rootfs/step2/conf.d/uc-pxx-step2", 0o644),
     "etc/uc-pxx-step2": ("dir", 0o755),
