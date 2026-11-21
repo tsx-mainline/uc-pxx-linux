@@ -142,7 +142,9 @@ failed read or a block that fails a check is `wait`.
 
 The state is `locked` while the marker `/run/uc-pxx-slot-a-changed` exists.
 `uc-pxx-arm-slot` creates the marker before it arms slot A. The running image
-then has not been proven good. The state goes back to `ok` when the marker is
+then has not been proven good. An automatic update with no restart does not
+arm slot A, so it makes no marker and the state stays `ok`
+([boot-control.md](boot-control.md) "The update rule"). The state goes back to `ok` when the marker is
 gone and the A/B block says that slot A is successful.
 
 The control of the status LED depends on the boot state only, for every

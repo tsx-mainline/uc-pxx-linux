@@ -72,18 +72,34 @@
 #                          (none here)
 #   tsx_board_pre_update   the board hook of tsx-autoupdate. It runs after the
 #                          check found packages and BEFORE apk upgrade changes
-#                          anything. It runs uc-pxx-arm-slot, which arms slot A
-#                          to "trying", so a bad update falls back to slot B
-#                          (docs/boot-control.md "The update rule"). When it
+#                          anything. When a restart follows the install (not
+#                          tsx_board_no_restart) it runs uc-pxx-arm-slot,
+#                          which arms slot A to "trying", so a bad update
+#                          falls back to slot B. When no restart follows (a
+#                          plain install) it arms nothing and runs only the
+#                          slot-A check of uc-pxx-arm-slot (read only:
+#                          tsx_board_slot_a_check; docs/boot-control.md "The
+#                          update rule"). When it
 #                          exits with a non-zero status, tsx-autoupdate does not
 #                          install and keeps the packages pending.
 #   tsx_board_post_update  the board hook of tsx-autoupdate after apk upgrade
-#                          and before the restart. It runs
-#                          /usr/sbin/uc-pxx-post-update, which writes the
-#                          kernel of uc-pxx-kernel-lts into boot_a. Status 0:
-#                          a restart is safe. 1: nothing was written, try
-#                          again later. Other: hold, a person must check the
-#                          unit (docs/boot-control.md "Kernel updates").
+#                          and before the restart. When a restart follows
+#                          (not tsx_board_no_restart) it runs
+#                          /usr/sbin/uc-pxx-post-update, which arms slot A and
+#                          writes the kernel of uc-pxx-kernel-lts into boot_a.
+#                          Status 0: a restart is safe. 1: nothing was written,
+#                          try again later. Other: hold, a person must check
+#                          the unit (docs/boot-control.md "Kernel updates").
+#                          Else it does nothing and returns 0 (no arm, no
+#                          write of boot_a, no restart follows).
+#   tsx_board_no_restart   status 0 when tsx-autoupdate said that no restart
+#                          follows the install: the shell variable
+#                          TSX_UPDATE_RESTART is 0 and not exported (a value
+#                          from the environment, or none, counts as a restart)
+#   tsx_board_slot_a_check the slot-A guard of uc-pxx-arm-slot, read only:
+#                          status 0 when U-Boot started slot A (or a RAM boot,
+#                          no u-boot,bootargs) and the root file system is
+#                          system_a, else 1 with a line that says why
 #   tsx_board_post_update_meaning N  the meaning of the status N of that hook,
 #                          for the text of Home Assistant
 #   tsx_board_update_status  a line for tsx-autoupdate status when boot_a does
@@ -93,7 +109,7 @@
 #   tsx_board_probe DIR    point the data reader at the board data from the
 #                          rescue system. Always succeeds here.
 # Test hooks: TSX_CFG (the cfg partition or a file), TSX_SYSBLOCK, TSX_DEVDIR,
-# TSX_DT_COMPATIBLE, TSX_RUN, TSX_BOOTCTL.
+# TSX_DT_COMPATIBLE, TSX_RUN, TSX_BOOTCTL, TSX_UBOOT_BOOTARGS, TSX_MOUNTINFO.
 
 TSX_FAMILY=${TSX_FAMILY:-uc-pxx}
 TSX_PKG_PREFIX=${TSX_PKG_PREFIX:-uc-pxx}
@@ -191,9 +207,61 @@ tsx_board_unit_id() {
 }
 tsx_board_hostname_hint() { return 0; }
 tsx_board_ledbar_map() { return 0; }
-# The board hook of tsx-autoupdate. The status of the function is the status
-# of uc-pxx-arm-slot: 0 armed and verified, 1 refused, 3 A/B state unknown.
-tsx_board_pre_update() { /usr/sbin/uc-pxx-arm-slot; }
+# The slot-A guard of uc-pxx-arm-slot (MAINLINE-STEP2-DESIGN §10 L5, Q-S9),
+# read only, with the same rule: U-Boot started slot A (exactly one word
+# androidboot.slot_suffix=_a in /proc/device-tree/chosen/u-boot,bootargs), or
+# a RAM boot (no such property), and the root file system is system_a. A
+# system that runs from slot B installs nothing, also with no restart.
+tsx_board_slot_a_check() {
+	_tb_gp=${TSX_UBOOT_BOOTARGS:-/proc/device-tree/chosen/u-boot,bootargs}
+	if [ -e "$_tb_gp" ]; then
+		_tb_gs=$(tr '\000\t' '  ' < "$_tb_gp" 2>/dev/null | tr -s ' ' '\n' | sed -n 's/^androidboot\.slot_suffix=//p')
+		case $_tb_gs in
+		_a) ;;
+		_b) echo "uc-pxx board: the running system is slot B, do NOT change system_a or boot_a from here"; return 1;;
+		*) echo "uc-pxx board: the booted slot cannot be read (no single androidboot.slot_suffix in $_tb_gp), do NOT change system_a or boot_a"; return 1;;
+		esac
+	fi
+	_tb_root=$(awk '$5 == "/" { d = $3 } END { print d }' "${TSX_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null)
+	_tb_sys=
+	for _tb_u in "${TSX_SYSBLOCK:-/sys/class/block}"/mmcblk*p*/uevent; do
+		[ -r "$_tb_u" ] && grep -qx 'PARTNAME=system_a' "$_tb_u" || continue
+		_tb_sys=$(cat "${_tb_u%/uevent}/dev" 2>/dev/null); break
+	done
+	if [ -z "$_tb_root" ] || [ "$_tb_root" != "$_tb_sys" ]; then
+		echo "uc-pxx board: the running root file system (${_tb_root:-unknown}) is not system_a (${_tb_sys:-not found}), do NOT change system_a or boot_a from here"
+		return 1
+	fi
+	return 0
+}
+
+# tsx_board_no_restart: status 0 when tsx-autoupdate said that no restart
+# follows this install: the shell variable TSX_UPDATE_RESTART is 0 and it is
+# not exported. A tsx-autoupdate with the restart decision for the hooks
+# sets it before each hook call as a shell variable. A value from the
+# environment (exported) does not count, and neither does no value (an older
+# tsx-autoupdate): then a restart counts as following, the old rule (arm
+# always).
+tsx_board_no_restart() {
+	[ "${TSX_UPDATE_RESTART:-1}" = 0 ] || return 1
+	case $(export -p 2>/dev/null) in *TSX_UPDATE_RESTART=*) return 1;; esac
+	return 0
+}
+
+# The board hook of tsx-autoupdate before apk upgrade. When a restart follows
+# the install (see tsx_board_no_restart), its status is the status of
+# uc-pxx-arm-slot: 0 armed and verified, 1 refused, 3 A/B state unknown.
+# Without a restart, slot A is not armed and no marker is made: the
+# install changes only packages that need no restart, as on a plain Alpine
+# system. Only the slot-A guard runs then (status 0, or 1 refused).
+tsx_board_pre_update() {
+	if tsx_board_no_restart; then
+		tsx_board_slot_a_check || return 1
+		echo "uc-pxx board: no restart after this install: slot A is not armed"
+		return 0
+	fi
+	/usr/sbin/uc-pxx-arm-slot
+}
 
 # The board hook of tsx-autoupdate after apk upgrade, before the restart. All
 # of its logic is in /usr/sbin/uc-pxx-post-update (package uc-pxx-boot-tools,
@@ -201,8 +269,19 @@ tsx_board_pre_update() { /usr/sbin/uc-pxx-arm-slot; }
 # runs uc-pxx-update-boot write --yes and checks the A/B state. Its status
 # follows the rule of tsx-autoupdate: 0 restart, 1 try again later, any other
 # status holds every install and restart until a person checks the unit
-# (docs/boot-control.md "Kernel updates").
-tsx_board_post_update() { /usr/sbin/uc-pxx-post-update; }
+# (docs/boot-control.md "Kernel updates"). It runs whenever a restart follows
+# (see tsx_board_no_restart), also when the pre hook did not arm (apk
+# changed a package that needs a restart but was not pending): so slot A is
+# armed before any restart. When no restart follows, it does nothing.
+# tsx-autoupdate says so here only when it said so to the pre hook too, so
+# slot A was not armed by this install.
+tsx_board_post_update() {
+	if tsx_board_no_restart; then
+		echo "uc-pxx board: no restart after this install: no board step (slot A not armed, boot_a not written)"
+		return 0
+	fi
+	/usr/sbin/uc-pxx-post-update
+}
 # The step and the meaning of a status, for the text of Home Assistant.
 TSX_POST_UPDATE_STEP=${TSX_POST_UPDATE_STEP:-writing the new kernel into boot_a}
 tsx_board_post_update_meaning() {

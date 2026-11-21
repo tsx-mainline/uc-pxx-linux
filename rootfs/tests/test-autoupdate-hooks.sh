@@ -10,6 +10,13 @@
 #   - the order of the calls: arm, apk upgrade, write of boot_a, A/B check,
 #     restart. No restart after a failed write. A new try, a hold and the
 #     command tsx-autoupdate post-update.
+#   - the restart decision (docs/boot-control.md "The update rule"): an
+#     update with no package that needs a restart arms nothing, runs no
+#     board step and does not restart; on slot B it installs nothing. The
+#     safety net: apk changes a package that needs a restart although the
+#     check did not list it, so the board step arms slot A before the restart.
+#   - a made-up slot A for the slot-A check of board.sh (u-boot,bootargs,
+#     mountinfo, /sys/class/block)
 # The test never runs as root: a reboot stub that a shell ignores (a busybox
 # that prefers its own applets) must not restart the host.
 set -u
@@ -50,8 +57,11 @@ cat > "$T/bin/apk" <<EOF
 case "\$1 \${2:-}" in
 "update ") exit 0;;
 "upgrade --simulate") cat "$T/sim.txt"; exit 0;;
-"upgrade ") echo APK >> "$T/order"; : > "$T/sim.txt"; exit "\$(cat "$T/apk.rc" 2>/dev/null || echo 0)";;
-"info -v") printf 'uc-pxx-board-0.1.0-r1\ntsx-base-0.3.12-r0\nuc-pxx-kernel-lts-6.18.54_git20261025-r1\n'; exit 0;;
+"upgrade ") echo APK >> "$T/order"; : > "$T/sim.txt"
+	# what the upgrade installs: info.next (if any) becomes the installed list
+	[ -f "$T/info.next" ] && mv "$T/info.next" "$T/info.txt"
+	exit "\$(cat "$T/apk.rc" 2>/dev/null || echo 0)";;
+"info -v") cat "$T/info.txt" 2>/dev/null; exit 0;;
 esac
 exit 0
 EOF
@@ -73,9 +83,30 @@ sha256sum "$T/bin/update-boot" "$T/bin/arm-slot" > "$T/list"
 sed -e "s|^LIST=/usr/share/uc-pxx/boot-control.sha256 ARM=/usr/sbin/uc-pxx-arm-slot TOOL=/usr/sbin/uc-pxx-update-boot BOOTCTL=/usr/sbin/uc-pxx-bootctl\$|LIST=$T/list ARM=$T/bin/arm-slot TOOL=$T/bin/update-boot BOOTCTL=$T/bin/bootctl|" \
 	-e "s|^TOOL_SHA=.*|TOOL_SHA=$(sha256sum "$T/bin/update-boot" | cut -c1-64)|" "$PU" > "$T/bin/post-update"
 chmod +x "$T/bin/post-update"
-sed -e "s|/usr/sbin/uc-pxx-arm-slot;|$T/bin/arm-slot;|" -e "s|/usr/sbin/uc-pxx-post-update;|$T/bin/post-update;|" "$BOARD" > "$T/board.sh"
+sed -e "s|/usr/sbin/uc-pxx-arm-slot\$|$T/bin/arm-slot|" -e "s|/usr/sbin/uc-pxx-post-update\$|$T/bin/post-update|" "$BOARD" > "$T/board.sh"
 [ "$(grep -c "$T/bin/" "$T/board.sh")" = 2 ] && grep -q "^LIST=$T/list" "$T/bin/post-update" && ok "the stub copies of board.sh and uc-pxx-post-update" || bad "the stub copies: a path did not change"
 printf 'MODE=manual\nAUTO_RESTART=on\n' > "$T/autoupdate.conf"
+# a made-up slot A (or B) for the slot-A check of board.sh
+mkdir -p "$T/sb/mmcblk0p22" "$T/sb/mmcblk0p23"
+printf 'PARTNAME=system_a\n' > "$T/sb/mmcblk0p22/uevent"; echo 179:22 > "$T/sb/mmcblk0p22/dev"
+printf 'PARTNAME=system_b\n' > "$T/sb/mmcblk0p23/uevent"; echo 179:23 > "$T/sb/mmcblk0p23/dev"
+slot() {  # slot a|b: U-Boot started that slot, its root file system is the root
+	printf 'console=ttyS2 androidboot.slot_suffix=_%s\0' "$1" > "$T/bootargs"
+	case $1 in a) d=179:22;; *) d=179:23;; esac
+	printf '22 1 %s / / rw - ext4 /dev/root rw\n' "$d" > "$T/mountinfo"
+}
+INFO='uc-pxx-board-0.1.0-r1
+tsx-base-0.3.12-r0
+uc-pxx-kernel-lts-6.18.54_git20261025-r1
+libfontenc-1.1.8-r0'
+INFO_FONT='uc-pxx-board-0.1.0-r1
+tsx-base-0.3.12-r0
+uc-pxx-kernel-lts-6.18.54_git20261025-r1
+libfontenc-1.1.10-r0'
+INFO_KERNEL='uc-pxx-board-0.1.0-r1
+tsx-base-0.3.12-r0
+uc-pxx-kernel-lts-6.18.54_git20261025-r2
+libfontenc-1.1.10-r0'
 TRYING='uc-pxx-bootctl: current: A{prio 15 tries 7 succ 0} B{prio 14 tries 0 succ 1} crc 0
 libavb-would-boot: a'
 GOOD='uc-pxx-bootctl: current: A{prio 15 tries 0 succ 1} B{prio 14 tries 0 succ 1} crc 0
@@ -85,7 +116,8 @@ run() {
 	PATH="$T/bin:$PATH" TSX_BOARD_CONF="$T/board.sh" TSX_AUTOUPDATE_CONF="$T/autoupdate.conf" \
 	TSX_AUTOUPDATE_OVERRIDE="$T/none" TSX_BOOT_ID_FILE="$T/bootid" TSX_RUN_DIR="$T/run" TSX_STATE_DIR="$T/state" \
 	TSX_LOG="$T/log" TSX_IDLED_STATE="$T/idled" TSX_KIOSK_CONF="$T/none" TSX_BUILD_ID_FILE="$T/none" \
-	TSX_INITD="$T/none" TSX_BACKLIGHT_CLASS="$T/none" TSX_RUNLEVELS="$T/none" $SH "$BIN" "$@"
+	TSX_INITD="$T/none" TSX_BACKLIGHT_CLASS="$T/none" TSX_RUNLEVELS="$T/none" \
+	TSX_UBOOT_BOOTARGS="$T/bootargs" TSX_MOUNTINFO="$T/mountinfo" TSX_SYSBLOCK="$T/sb" $SH "$BIN" "$@"
 }
 field() { sed -n "s/^$1 //p" "$T/state/fields"; }
 order() { tr '\n' ' ' < "$T/order" 2>/dev/null | sed 's/ $//'; }
@@ -96,6 +128,14 @@ start() {
 	printf '(1/1) Upgrading uc-pxx-kernel-lts (6.18.54_git20261025-r0 -> 6.18.54_git20261025-r1)\n' > "$T/sim.txt"
 	echo 0 > "$T/arm.rc"; echo 0 > "$T/apk.rc"; echo "$1" > "$T/ub.rc"; echo 0 > "$T/bc.rc"
 	printf '%s\n' "$TRYING" > "$T/ab.txt"
+	printf '%s\n' "$INFO" > "$T/info.txt"; rm -f "$T/info.next"
+	slot a
+}
+# start_font: a fresh state with only libfontenc pending (no restart needed)
+start_font() {
+	start 0
+	printf '(1/1) Upgrading libfontenc (1.1.8-r0 -> 1.1.10-r0)\n' > "$T/sim.txt"
+	printf '%s\n' "$INFO_FONT" > "$T/info.next"
 }
 
 echo "== a kernel update: arm, apk upgrade, arm, write boot_a, check, restart =="
@@ -200,6 +240,124 @@ grep -q 'another tsx-autoupdate run is active' "$T/log" && ok "the skip is in th
 wait "$LP"
 run now >/dev/null
 eq "$(order)" "ARM APK ARM UB BC REBOOT" "after the lock is free: the install runs"
+
+# The parts below need a tsx-autoupdate that gives the hooks the restart
+# decision (TSX_UPDATE_RESTART). With an older one (COMMON_REF of CI) the
+# hooks arm for every update, the old rule: the parts above cover it.
+if ! grep -q '^TSX_UPDATE_RESTART=1$' "$BIN"; then
+	echo "SKIPPED (the restart decision): $BIN gives the hooks no TSX_UPDATE_RESTART"
+	echo "$N passed, $F failed"
+	[ "$F" = 0 ]; exit
+fi
+
+echo "== no restart needed (only libfontenc): no arm, no board step, no restart =="
+start_font
+run now >/dev/null
+eq "$(order)" "APK" "only apk upgrade: no arm, no write of boot_a, no A/B check, no restart"
+eq "$(field post_update)/$(field last_result)/$(field restart_required)" "/ok/0" "nothing open, last_result ok, no restart required"
+grep -q 'restart decision 0' "$T/log" && ok "the log names the restart decision 0" || bad "no log line of the restart decision"
+grep -q 'slot A is not armed' "$T/log" && ok "the pre hook logs that slot A is not armed" || bad "no log line of the pre hook"
+grep -q 'no board step (slot A not armed, boot_a not written)' "$T/log" && ok "the post hook logs that it did nothing" || bad "no log line of the post hook"
+[ -e "$T/run/restart-block" ] && bad "a restart block after a plain install" || ok "no restart block after a plain install"
+
+echo "== no restart needed, AUTO_RESTART on, the tick in the window: the same =="
+start_font
+printf 'MODE=auto\nAUTO_RESTART=on\nWINDOW=00:00-23:59\n' > "$T/autoupdate.conf"; echo blank > "$T/idled"
+run >/dev/null
+eq "$(order)" "APK" "the tick: only apk upgrade"
+printf 'MODE=manual\nAUTO_RESTART=on\n' > "$T/autoupdate.conf"
+
+echo "== no restart needed, the environment says TSX_UPDATE_RESTART=0 or 1: not used =="
+start 0
+TSX_UPDATE_RESTART=0 run now >/dev/null
+eq "$(order)" "ARM APK ARM UB BC REBOOT" "a kernel update with TSX_UPDATE_RESTART=0 in the environment: armed as before"
+start_font
+TSX_UPDATE_RESTART=1 run now >/dev/null
+eq "$(order)" "APK" "a plain update with TSX_UPDATE_RESTART=1 in the environment: no arm"
+
+echo "== no restart needed, the system runs from slot B: nothing installs =="
+start_font
+slot b
+run now >/dev/null
+eq "$(order)" "" "slot B: no arm, no apk upgrade"
+eq "$(field post_update)/$(field last_result)/$(field pending_count)" "/pre-update hook rc=1/1" "slot B: refused by the slot-A check, the package stays pending"
+grep -q 'the running system is slot B' "$T/log" && ok "the log says why" || bad "no log line of the slot-A check"
+
+echo "== no restart needed, apk upgrade fails: no arm, no board step, no restart =="
+start_font
+echo 1 > "$T/apk.rc"
+run now >/dev/null
+eq "$(order)" "APK" "a failed plain upgrade: nothing armed"
+eq "$(field post_update)/$(field last_result)" "/apk upgrade rc=1" "nothing open, the failed upgrade in last_result"
+
+echo "== the safety net: apk changes the kernel package although only libfontenc was pending =="
+start_font
+printf '%s\n' "$INFO_KERNEL" > "$T/info.next"
+run now >/dev/null
+eq "$(order)" "APK ARM UB BC REBOOT" "the board step arms slot A, writes boot_a and checks before the restart"
+eq "$(field post_update)/$(field last_result)" "/ok" "nothing open"
+grep -q 'apk changed a package that needs a restart, although the check listed none: restart decision 1 (uc-pxx-kernel-lts' "$T/log" && ok "the log names the package" || bad "no log line of the safety net"
+
+echo "== the safety net, AUTO_RESTART off: armed, no restart, restart required =="
+start_font
+printf '%s\n' "$INFO_KERNEL" > "$T/info.next"
+printf 'MODE=manual\nAUTO_RESTART=off\n' > "$T/autoupdate.conf"
+run now >/dev/null
+eq "$(order)/$(field restart_required)" "APK ARM UB BC/1" "armed before any restart, the restart waits"
+printf 'MODE=manual\nAUTO_RESTART=on\n' > "$T/autoupdate.conf"
+
+echo "== the safety net, the board step fails (21): held, no restart =="
+start_font
+printf '%s\n' "$INFO_KERNEL" > "$T/info.next"; echo 21 > "$T/ub.rc"
+run now >/dev/null
+eq "$(order)/$(field post_update)" "APK ARM UB/hold 21" "no restart, held"
+: > "$T/order"; echo 0 > "$T/ub.rc"
+run post-update >/dev/null 2>&1
+eq "$(order)/$(field post_update)/$(field restart_required)" "ARM UB BC//1" "post-update by hand: the full step, restart required"
+
+echo "== the safety net, the arm refuses in the board step (arm 1, valid A/B): retry, no restart =="
+start_font
+printf '%s\n' "$INFO_KERNEL" > "$T/info.next"; echo 1 > "$T/arm.rc"
+run now >/dev/null
+eq "$(order)/$(field post_update)" "APK ARM BC/retry 1" "no restart, the next install tries again"
+: > "$T/order"; echo 0 > "$T/arm.rc"; : > "$T/sim.txt"
+run now >/dev/null
+eq "$(order)/$(field post_update)" "ARM UB BC REBOOT/" "the new try: arm, write, check, restart"
+
+echo "== the safety net: apk info -v prints nothing after the upgrade =="
+start_font
+: > "$T/info.next"
+run now >/dev/null
+eq "$(order)" "APK ARM UB BC REBOOT" "an empty list counts as a change that needs a restart"
+
+echo "== a plain update while the board step of an earlier install is not done (retry 1): the full step =="
+start 1
+run now >/dev/null
+eq "$(field post_update)" "retry 1" "retry state after the tool's 1"
+: > "$T/order"; echo 0 > "$T/ub.rc"
+printf '(1/1) Upgrading libfontenc (1.1.8-r0 -> 1.1.10-r0)\n' > "$T/sim.txt"; printf '%s\n' "$INFO_FONT" > "$T/info.next"
+run now >/dev/null
+eq "$(order)/$(field post_update)" "ARM APK ARM UB BC REBOOT/" "pre hook arms, post step, restart (as before)"
+
+echo "== a plain update while held: nothing; post-update by hand: the full step =="
+start 21
+run now >/dev/null
+eq "$(field post_update)" "hold 21" "held"
+: > "$T/order"; echo 0 > "$T/ub.rc"
+printf '(1/1) Upgrading libfontenc (1.1.8-r0 -> 1.1.10-r0)\n' > "$T/sim.txt"
+run now >/dev/null
+eq "$(order)" "" "Install while held: nothing runs"
+TSX_UPDATE_RESTART=0 run post-update >/dev/null 2>&1
+eq "$(order)/$(field post_update)" "ARM UB BC/" "post-update by hand (TSX_UPDATE_RESTART=0 in the environment): arm, the tool, the check"
+
+echo "== an owed step (a power loss in apk upgrade) and nothing pending: the full step and a restart =="
+start_font
+mkdir -p "$T/state"; : > "$T/sim.txt"
+run check >/dev/null
+sed -i 's/^post_update .*/post_update owed/' "$T/state/fields"
+: > "$T/order"
+run now >/dev/null
+eq "$(order)/$(field post_update)" "ARM UB BC REBOOT/" "owed: the step runs again with the decision 1"
 
 echo "$N passed, $F failed"
 [ "$F" = 0 ]

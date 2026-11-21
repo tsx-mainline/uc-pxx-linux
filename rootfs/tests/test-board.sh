@@ -34,29 +34,111 @@ eq "$(sh_run TSX_SOUND_CARD=OTHER TSX_BT_CHIP=/x)" "OTHER//x" "a value in the en
 echo "== the board hook of tsx-autoupdate =="
 SH_CODE='type tsx_board_pre_update >/dev/null 2>&1 && echo defined'
 eq "$(sh_run)" "defined" "tsx_board_pre_update is defined"
-grep -q '^tsx_board_pre_update() { /usr/sbin/uc-pxx-arm-slot; }$' "$BOARD" && ok "the hook runs /usr/sbin/uc-pxx-arm-slot and nothing else" || bad "the hook is not exactly one call of uc-pxx-arm-slot"
+# The hook: with a restart (TSX_UPDATE_RESTART not 0) exactly one call of
+# uc-pxx-arm-slot; with 0 only the read-only slot-A check (docs/boot-control.md "The update rule").
+hook_body=$(sed -n '/^tsx_board_pre_update() {$/,/^}$/p' "$BOARD")
+eq "$hook_body" 'tsx_board_pre_update() {
+	if tsx_board_no_restart; then
+		tsx_board_slot_a_check || return 1
+		echo "uc-pxx board: no restart after this install: slot A is not armed"
+		return 0
+	fi
+	/usr/sbin/uc-pxx-arm-slot
+}' "the pre hook: the slot-A check at 0, else exactly one call of uc-pxx-arm-slot"
 grep -q 'TSX_PRE_UPDATE_HOOK' "$BOARD" && bad "board.sh still has the TSX_PRE_UPDATE_HOOK placeholder" || ok "no TSX_PRE_UPDATE_HOOK placeholder"
-# replace the program path with a stub: the hook returns its exit status and its output goes through
+# A made-up slot A: u-boot,bootargs, mountinfo and /sys/class/block (test hooks of the slot-A check).
+mkslot() {  # mkslot SUFFIX ROOTPART: the booted slot word (or "none": no property) and the root partition
+	rm -rf "$T/sb" "$T/bootargs"; mkdir -p "$T/sb/mmcblk0p22" "$T/sb/mmcblk0p23"
+	printf 'PARTNAME=system_a\n' > "$T/sb/mmcblk0p22/uevent"; echo 179:22 > "$T/sb/mmcblk0p22/dev"
+	printf 'PARTNAME=system_b\n' > "$T/sb/mmcblk0p23/uevent"; echo 179:23 > "$T/sb/mmcblk0p23/dev"
+	case $1 in none) ;; multi) printf 'x androidboot.slot_suffix=_a androidboot.slot_suffix=_a\0' > "$T/bootargs";;
+	*) printf 'console=ttyS2 androidboot.slot_suffix=%s rw\0' "$1" > "$T/bootargs";; esac
+	printf '22 1 %s / / rw - ext4 /dev/root rw\n' "$2" > "$T/mountinfo"
+}
+SLOTENV="TSX_UBOOT_BOOTARGS=$T/bootargs TSX_MOUNTINFO=$T/mountinfo TSX_SYSBLOCK=$T/sb"
+# with a restart: the hook returns the exit status of uc-pxx-arm-slot and its output goes through
+for ur in 1 ''; do
 for rc in 0 1 3; do
 	printf '#!/bin/sh\necho "armed-stub rc=%s"\nexit %s\n' "$rc" "$rc" > "$T/arm-stub"; chmod +x "$T/arm-stub"
 	sed "s|/usr/sbin/uc-pxx-arm-slot|$T/arm-stub|" "$BOARD" > "$T/board-stub.sh"
-	out=$(env -i PATH="$PATH" sh -c ". '$T/board-stub.sh'; tsx_board_pre_update; echo status=\$?")
+	out=$(env -i PATH="$PATH" ${ur:+TSX_UPDATE_RESTART=$ur} sh -c ". '$T/board-stub.sh'; tsx_board_pre_update; echo status=\$?")
 	eq "$out" "armed-stub rc=$rc
-status=$rc" "the hook returns the exit status $rc of uc-pxx-arm-slot"
+status=$rc" "restart decision '${ur:-unset}': the hook returns the exit status $rc of uc-pxx-arm-slot"
+done
+done
+# without a restart: no arm; the slot-A check decides (0 on slot A with root system_a, else 1)
+printf '#!/bin/sh\necho "armed-stub"\nexit 0\n' > "$T/arm-stub"; chmod +x "$T/arm-stub"
+sed "s|/usr/sbin/uc-pxx-arm-slot|$T/arm-stub|" "$BOARD" > "$T/board-stub.sh"
+for c in "_a 179:22 0" "none 179:22 0" "_b 179:22 1" "_b 179:23 1" "_a 179:23 1" "multi 179:22 1" "_x 179:22 1"; do
+	set -- $c
+	mkslot "$1" "$2"
+	out=$(env -i PATH="$PATH" $SLOTENV sh -c ". '$T/board-stub.sh'; TSX_UPDATE_RESTART=0; tsx_board_pre_update; echo status=\$?")
+	case $out in *armed-stub*) bad "restart decision 0, slot $1 root $2: the hook ran uc-pxx-arm-slot";; *) ok "restart decision 0, slot $1 root $2: no arm";; esac
+	eq "${out##*status=}" "$3" "restart decision 0, slot $1 root $2: status $3"
+done
+mkslot _b 179:23
+out=$(env -i PATH="$PATH" $SLOTENV sh -c ". '$T/board-stub.sh'; TSX_UPDATE_RESTART=0; tsx_board_pre_update")
+case $out in *"running system is slot B"*) ok "slot B: the refusal says why";; *) bad "slot B refusal text: $out";; esac
+mkslot _a 179:22
+SH_CODE='tsx_board_slot_a_check; echo status=$?'
+eq "$(sh_run TSX_UBOOT_BOOTARGS="$T/bootargs" TSX_MOUNTINFO="$T/mountinfo" TSX_SYSBLOCK="$T/sb")" "status=0" "tsx_board_slot_a_check: slot A, root system_a"
+# the slot-A check of board.sh has the rule of uc-pxx-arm-slot (the same commands)
+AS=$HERE/overlay/usr/sbin/uc-pxx-arm-slot
+for l in "sed -n 's/^androidboot\\.slot_suffix=//p'" "awk '\$5 == \"/\" { d = \$3 } END { print d }'" "grep -qx 'PARTNAME=system_a'"; do
+	grep -qF "$l" "$AS" && grep -qF "$l" "$BOARD" && ok "the slot-A check and uc-pxx-arm-slot both have: $l" || bad "the slot-A check differs from uc-pxx-arm-slot: $l"
 done
 unset SH_CODE
 
 echo "== the board hook of tsx-autoupdate after apk upgrade =="
 SH_CODE='type tsx_board_post_update >/dev/null 2>&1 && echo defined'
 eq "$(sh_run)" "defined" "tsx_board_post_update is defined"
-grep -q '^tsx_board_post_update() { /usr/sbin/uc-pxx-post-update; }$' "$BOARD" && ok "the hook runs /usr/sbin/uc-pxx-post-update and nothing else" || bad "the hook is not exactly one call of uc-pxx-post-update"
-grep -v -e '^[[:space:]]*#' -e '^tsx_board_pre_update() { /usr/sbin/uc-pxx-arm-slot; }$' "$BOARD" | grep -Eq 'uc-pxx-(arm-slot|flash-boot)|uc-pxx-update-boot write|bootctl (arm-trying|mark-successful)' && bad "board.sh calls a writing program of the boot control outside the two hooks" || ok "board.sh calls no writing program of the boot control outside the two hooks"
+hook_body=$(sed -n '/^tsx_board_post_update() {$/,/^}$/p' "$BOARD")
+eq "$hook_body" 'tsx_board_post_update() {
+	if tsx_board_no_restart; then
+		echo "uc-pxx board: no restart after this install: no board step (slot A not armed, boot_a not written)"
+		return 0
+	fi
+	/usr/sbin/uc-pxx-post-update
+}' "the post hook: nothing at 0, else exactly one call of uc-pxx-post-update"
+# The writing programs of the boot control: only the one line of each hook.
+grep -v -e '^[[:space:]]*#' -e '^	/usr/sbin/uc-pxx-arm-slot$' "$BOARD" | grep -Eq 'uc-pxx-(arm-slot|flash-boot)|uc-pxx-update-boot write|bootctl (arm-trying|mark-successful)' && bad "board.sh calls a writing program of the boot control outside the two hooks" || ok "board.sh calls no writing program of the boot control outside the two hooks"
+eq "$(grep -c '^	/usr/sbin/uc-pxx-arm-slot$' "$BOARD")/$(grep -c '^	/usr/sbin/uc-pxx-post-update$' "$BOARD")" "1/1" "one call of each hook program"
+for ur in 1 ''; do
 for rc in 0 1 21 41; do
 	printf '#!/bin/sh\necho "post-update-stub rc=%s"\nexit %s\n' "$rc" "$rc" > "$T/pu-stub"; chmod +x "$T/pu-stub"
-	sed "s|/usr/sbin/uc-pxx-post-update;|$T/pu-stub;|" "$BOARD" > "$T/board-pu.sh"
-	out=$(env -i PATH="$PATH" sh -c ". '$T/board-pu.sh'; tsx_board_post_update; echo status=\$?")
+	sed "s|/usr/sbin/uc-pxx-post-update\$|$T/pu-stub|" "$BOARD" > "$T/board-pu.sh"
+	out=$(env -i PATH="$PATH" ${ur:+TSX_UPDATE_RESTART=$ur} sh -c ". '$T/board-pu.sh'; tsx_board_post_update; echo status=\$?")
 	eq "$out" "post-update-stub rc=$rc
-status=$rc" "the hook returns the exit status $rc of uc-pxx-post-update"
+status=$rc" "restart decision '${ur:-unset}': the hook returns the exit status $rc of uc-pxx-post-update"
+done
+done
+printf '#!/bin/sh\necho "post-update-stub"\nexit 41\n' > "$T/pu-stub"; chmod +x "$T/pu-stub"
+out=$(env -i PATH="$PATH" sh -c ". '$T/board-pu.sh'; TSX_UPDATE_RESTART=0; tsx_board_post_update; echo status=\$?")
+eq "$out" "uc-pxx board: no restart after this install: no board step (slot A not armed, boot_a not written)
+status=0" "restart decision 0: the post hook runs nothing and returns 0"
+# an exported 0 (from the environment, or an export in the shell) is not the decision: the full step
+out=$(env -i PATH="$PATH" TSX_UPDATE_RESTART=0 sh -c ". '$T/board-pu.sh'; tsx_board_post_update; echo status=\$?")
+eq "$out" "post-update-stub
+status=41" "an exported TSX_UPDATE_RESTART=0 from the environment: the post hook runs uc-pxx-post-update"
+out=$(env -i PATH="$PATH" sh -c ". '$T/board-pu.sh'; export TSX_UPDATE_RESTART=0; tsx_board_post_update; echo status=\$?")
+eq "$out" "post-update-stub
+status=41" "an exported TSX_UPDATE_RESTART=0: the post hook runs uc-pxx-post-update"
+echo "== tsx_board_no_restart: only a shell variable 0 that is not exported =="
+for c in "unset:1" "sh0:0" "sh1:1" "shx:1" "env0:1" "env1:1" "exp0:1" "envunset0:0"; do
+	case ${c%%:*} in
+	unset) code=':' envv=;;
+	sh0) code='TSX_UPDATE_RESTART=0' envv=;;
+	sh1) code='TSX_UPDATE_RESTART=1' envv=;;
+	shx) code='TSX_UPDATE_RESTART=no' envv=;;
+	env0) code=':' envv=TSX_UPDATE_RESTART=0;;
+	env1) code=':' envv=TSX_UPDATE_RESTART=1;;
+	exp0) code='export TSX_UPDATE_RESTART=0' envv=;;
+	envunset0) code='unset TSX_UPDATE_RESTART; TSX_UPDATE_RESTART=0' envv=TSX_UPDATE_RESTART=0;;
+	esac
+	for shl in sh "busybox sh"; do
+		got=$(env -i PATH="$PATH" $envv $shl -c ". '$BOARD'; $code; tsx_board_no_restart; echo \$?")
+		eq "$got" "${c#*:}" "tsx_board_no_restart ($shl): ${c%%:*}"
+	done
 done
 SH_CODE='printf "%s" "$TSX_POST_UPDATE_STEP"'; eq "$(sh_run)" "writing the new kernel into boot_a" "TSX_POST_UPDATE_STEP"
 SH_CODE='for n in 1 13 21 24 30 40 41 77; do tsx_board_post_update_meaning $n; done | wc -l'; eq "$(sh_run | tr -d ' ')" 8 "tsx_board_post_update_meaning gives one line for each status"

@@ -293,10 +293,12 @@ variable and the board hook need a tsx-linux-common that has them (see the
 note in "Where the packages come from").
 
 The functions `tsx_board_pre_update` and `tsx_board_post_update` are the
-board hooks of `tsx-autoupdate`. The first runs `uc-pxx-arm-slot` before
-`apk upgrade` changes the system. The second runs `uc-pxx-post-update` after
-`apk upgrade` and before the restart, so a new kernel goes into `boot_a`
-([boot-control.md](boot-control.md) "Kernel updates"). `TSX_POST_UPDATE_STEP`,
+board hooks of `tsx-autoupdate`. When the install needs a restart, the first
+runs `uc-pxx-arm-slot` before `apk upgrade` changes the system, and the second
+runs `uc-pxx-post-update` after `apk upgrade` and before the restart, so a new
+kernel goes into `boot_a` ([boot-control.md](boot-control.md) "Kernel
+updates"). An install with no restart arms nothing and runs no board step
+([boot-control.md](boot-control.md) "The update rule"). `TSX_POST_UPDATE_STEP`,
 `tsx_board_post_update_meaning` and `tsx_board_update_status` give the text
 of Home Assistant and of `tsx-autoupdate status`.
 
