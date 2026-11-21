@@ -241,10 +241,12 @@ tsx_board_slot_a_check() {
 # sets it before each hook call as a shell variable. A value from the
 # environment (exported) does not count, and neither does no value (an older
 # tsx-autoupdate): then a restart counts as following, the old rule (arm
-# always).
+# always). A failed `export -p` (no output) counts as a restart too.
 tsx_board_no_restart() {
 	[ "${TSX_UPDATE_RESTART:-1}" = 0 ] || return 1
-	case $(export -p 2>/dev/null) in *TSX_UPDATE_RESTART=*) return 1;; esac
+	# An empty list (export -p failed: a hook always has PATH exported) counts
+	# as a restart too.
+	case $(export -p 2>/dev/null) in ''|*TSX_UPDATE_RESTART=*) return 1;; esac
 	return 0
 }
 
@@ -257,7 +259,7 @@ tsx_board_no_restart() {
 tsx_board_pre_update() {
 	if tsx_board_no_restart; then
 		tsx_board_slot_a_check || return 1
-		echo "uc-pxx board: no restart after this install: slot A is not armed"
+		echo "uc-pxx board: no restart after this install: this install does not arm slot A"
 		return 0
 	fi
 	/usr/sbin/uc-pxx-arm-slot
@@ -277,7 +279,7 @@ tsx_board_pre_update() {
 # slot A was not armed by this install.
 tsx_board_post_update() {
 	if tsx_board_no_restart; then
-		echo "uc-pxx board: no restart after this install: no board step (slot A not armed, boot_a not written)"
+		echo "uc-pxx board: no restart after this install: no board step (slot A not armed by this install, boot_a not written)"
 		return 0
 	fi
 	/usr/sbin/uc-pxx-post-update

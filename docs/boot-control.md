@@ -174,8 +174,11 @@ not changed when only `system_a` changed.
 While slot A is "successful", a bad change to `system_a` has no automatic
 fallback to slot B. This holds for a new `init`, `openrc`, `sshd` or hook
 from `apk upgrade`, and for a rewrite of `system_a`. So every program that
-changes `boot_a`, or changes `system_a` before a restart, must call
-`uc-pxx-arm-slot` first and must stop when it fails:
+changes `boot_a`, or changes `system_a` for an update after which a restart
+follows, must call `uc-pxx-arm-slot` first and must stop when it fails. One
+exception, the safety net below: when `apk upgrade` itself changes a package
+that needs a restart and that the check did not list, the arm comes after
+`apk upgrade`, in `uc-pxx-post-update`, before any restart. The programs:
 
 - `tsx-autoupdate`, through the board hook `tsx_board_pre_update` in
   `board.sh`, for an update that needs a restart (below). The hook runs
@@ -190,7 +193,8 @@ changes `boot_a`, or changes `system_a` before a restart, must call
 before the install if a restart follows: when a pending package is the
 kernel (`linux*`, `uc-pxx-kernel*`), musl, openrc or busybox, a `tsx-*`
 package (except `tsx-keys` and `tsx-ledbar-fw`) or a `uc-pxx-*` package, or
-when the board step of an earlier install is not done. It gives the board
+when the board step of an earlier install is not done (`tsx-*-kernel*`, the
+kernel of another family, does not count). It gives the board
 hooks this decision in the shell variable `TSX_UPDATE_RESTART` (`1` or `0`,
 never exported; tsx-linux-common `docs/autoupdate.md`, "The restart
 decision"). The hooks of `board.sh` act on it:
@@ -198,14 +202,23 @@ decision"). The hooks of `board.sh` act on it:
 | Decision | `tsx_board_pre_update` | `tsx_board_post_update` | After the install |
 |---|---|---|---|
 | 1 (a restart follows) | `uc-pxx-arm-slot`: slot A "trying" {15,7,0}, the marker `/run/uc-pxx-slot-a-changed` | `uc-pxx-post-update` (below) | The restart by the restart rule, after status 0 only |
-| 0 (no restart) | Only the slot-A check of `uc-pxx-arm-slot` (read only, `tsx_board_slot_a_check`): nothing is armed, no marker | Nothing (status 0) | No restart. Slot A stays as it was ("successful"); the boot-marking hook and the LED are not changed |
+| 0 (no restart) | Only the slot-A check of `uc-pxx-arm-slot` (read only, `tsx_board_slot_a_check`): nothing is armed, no marker | Nothing (status 0) | No restart. This install does not change the A/B state: slot A stays as it was (normally "successful"; "trying" when an earlier install of this boot armed it), and the boot-marking hook and the LED are not changed by it |
 
 An update with no restart is a plain `apk upgrade`, as on a plain Alpine
 system: the packages that it changes take effect without a restart, so
-slot A keeps its state, and nothing waits for a restart. The cost: a
-package of that kind that breaks the next boot of slot A (at a later
-restart for another reason) has no automatic fallback to slot B, because
-slot A is "successful". Recovery is then over the cable.
+slot A keeps its state, and nothing waits for a restart. The costs (accepted
+with the owner's rule; recovery is then over the cable):
+
+- A package of that kind that breaks the next boot of slot A has no automatic
+  fallback to slot B, because slot A is "successful". This holds for a
+  restart by a person or a power loss. An automatic restart of
+  `tsx-autoupdate` always comes after an arm (a restart update arms first, so
+  its 7 tries cover the earlier plain updates too).
+- A power loss during a plain `apk upgrade` boots slot A "successful" with a
+  half-finished install and no fallback. The field `post_update` is then
+  `owed`, and the next install runs the full step (arm, `boot_a`, restart).
+- A tick soon after a boot can install a plain update before the
+  boot-marking hook marks slot A; that is the same as above.
 
 The slot-A check also runs for an update with no restart: in a boot of slot
 B, or with a root that is not `system_a`, the pre hook exits 1 and nothing
@@ -218,10 +231,16 @@ and after `apk upgrade`. Then the post hook gets the decision 1 although the
 pre hook got 0: `uc-pxx-post-update` arms slot A, writes `boot_a` when the
 kernel changed, and checks the A/B state, all before any restart. The
 restart follows only after its status 0. Any other status is a retry or a
-hold, as in the table of "Kernel updates", and nothing restarts. A list that
-is empty after `apk upgrade` counts as such a change. Between the end of `apk
-upgrade` and the arm, slot A is "successful" with a changed `system_a`: a power
-loss in that window boots slot A with no fallback (as a plain Alpine system).
+hold, as in the table of "Kernel updates", and nothing restarts. A package
+that apk removes counts too; one that apk replaces with the same version is
+not seen. A list that is empty after `apk upgrade` counts as such a change.
+Between the end of `apk upgrade` and the arm, slot A is "successful" with a
+changed `system_a`: a restart in that window boots slot A with no fallback.
+The window ends at the arm. When `uc-pxx-post-update` stops before its arm (41,
+1N, or 1 after an arm refusal: `retry 1`), the window lasts until a later good
+step. A hold blocks the Restart button (`/run/tsx/restart-block`); `retry 1`
+does not. So after a `retry 1` of the safety net, do not restart by hand
+before `tsx-autoupdate post-update` returned 0.
 
 The decision is never 0 for the post hook when the pre hook had 1. A new try
 of the board step (`retry 1`, `owed`) and `tsx-autoupdate post-update` by
@@ -422,9 +441,10 @@ checksums before they write the metadata sector on a panel.
 - The tool must back up the sector and read it back after a write.
 - The hook must refuse to mark a slot when the running kernel does not match
   the image in the slot. It takes the token from the kernel command line only.
-- Every change to `boot_a`, and every change to `system_a` before a restart,
-  must arm slot A first. An automatic update with no restart arms nothing
-  (see "The update rule").
+- Every change to `boot_a`, and every change to `system_a` for an update
+  after which a restart follows, must arm slot A first. An automatic update
+  with no restart arms nothing, and the safety net arms after `apk upgrade`,
+  before any restart (see "The update rule").
 - The hook must not run while the flash wrapper runs.
 - The hook must not mark a boot after a kernel oops.
 - Phase 2 needs the tool for both slots. See [boot.md](boot.md). The mark

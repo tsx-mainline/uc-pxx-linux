@@ -40,7 +40,7 @@ hook_body=$(sed -n '/^tsx_board_pre_update() {$/,/^}$/p' "$BOARD")
 eq "$hook_body" 'tsx_board_pre_update() {
 	if tsx_board_no_restart; then
 		tsx_board_slot_a_check || return 1
-		echo "uc-pxx board: no restart after this install: slot A is not armed"
+		echo "uc-pxx board: no restart after this install: this install does not arm slot A"
 		return 0
 	fi
 	/usr/sbin/uc-pxx-arm-slot
@@ -95,7 +95,7 @@ eq "$(sh_run)" "defined" "tsx_board_post_update is defined"
 hook_body=$(sed -n '/^tsx_board_post_update() {$/,/^}$/p' "$BOARD")
 eq "$hook_body" 'tsx_board_post_update() {
 	if tsx_board_no_restart; then
-		echo "uc-pxx board: no restart after this install: no board step (slot A not armed, boot_a not written)"
+		echo "uc-pxx board: no restart after this install: no board step (slot A not armed by this install, boot_a not written)"
 		return 0
 	fi
 	/usr/sbin/uc-pxx-post-update
@@ -114,7 +114,7 @@ done
 done
 printf '#!/bin/sh\necho "post-update-stub"\nexit 41\n' > "$T/pu-stub"; chmod +x "$T/pu-stub"
 out=$(env -i PATH="$PATH" sh -c ". '$T/board-pu.sh'; TSX_UPDATE_RESTART=0; tsx_board_post_update; echo status=\$?")
-eq "$out" "uc-pxx board: no restart after this install: no board step (slot A not armed, boot_a not written)
+eq "$out" "uc-pxx board: no restart after this install: no board step (slot A not armed by this install, boot_a not written)
 status=0" "restart decision 0: the post hook runs nothing and returns 0"
 # an exported 0 (from the environment, or an export in the shell) is not the decision: the full step
 out=$(env -i PATH="$PATH" TSX_UPDATE_RESTART=0 sh -c ". '$T/board-pu.sh'; tsx_board_post_update; echo status=\$?")
@@ -140,6 +140,8 @@ for c in "unset:1" "sh0:0" "sh1:1" "shx:1" "env0:1" "env1:1" "exp0:1" "envunset0
 		eq "$got" "${c#*:}" "tsx_board_no_restart ($shl): ${c%%:*}"
 	done
 done
+# an empty export -p (a failure; a hook always has PATH exported) counts as a restart (the pattern '')
+grep -qF "case \$(export -p 2>/dev/null) in ''|*TSX_UPDATE_RESTART=*) return 1;; esac" "$BOARD" && ok "tsx_board_no_restart: an empty export -p counts as a restart" || bad "tsx_board_no_restart: no fail-closed pattern for an empty export -p"
 SH_CODE='printf "%s" "$TSX_POST_UPDATE_STEP"'; eq "$(sh_run)" "writing the new kernel into boot_a" "TSX_POST_UPDATE_STEP"
 SH_CODE='for n in 1 13 21 24 30 40 41 77; do tsx_board_post_update_meaning $n; done | wc -l'; eq "$(sh_run | tr -d ' ')" 8 "tsx_board_post_update_meaning gives one line for each status"
 SH_CODE='tsx_board_post_update_meaning 21'; eq "$(sh_run)" "boot_a may hold a partial or an old image" "the meaning of 21"

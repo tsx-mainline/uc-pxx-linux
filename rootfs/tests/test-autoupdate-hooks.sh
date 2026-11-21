@@ -256,8 +256,8 @@ run now >/dev/null
 eq "$(order)" "APK" "only apk upgrade: no arm, no write of boot_a, no A/B check, no restart"
 eq "$(field post_update)/$(field last_result)/$(field restart_required)" "/ok/0" "nothing open, last_result ok, no restart required"
 grep -q 'restart decision 0' "$T/log" && ok "the log names the restart decision 0" || bad "no log line of the restart decision"
-grep -q 'slot A is not armed' "$T/log" && ok "the pre hook logs that slot A is not armed" || bad "no log line of the pre hook"
-grep -q 'no board step (slot A not armed, boot_a not written)' "$T/log" && ok "the post hook logs that it did nothing" || bad "no log line of the post hook"
+grep -q 'this install does not arm slot A' "$T/log" && ok "the pre hook logs that slot A is not armed" || bad "no log line of the pre hook"
+grep -q 'no board step (slot A not armed by this install, boot_a not written)' "$T/log" && ok "the post hook logs that it did nothing" || bad "no log line of the post hook"
 [ -e "$T/run/restart-block" ] && bad "a restart block after a plain install" || ok "no restart block after a plain install"
 
 echo "== no restart needed, AUTO_RESTART on, the tick in the window: the same =="
