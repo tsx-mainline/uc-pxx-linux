@@ -14,6 +14,8 @@
 #     that is not the signed one, a patched vbmeta that is not the pinned patch
 #   - vbmeta-patch.py: the output is the pinned patch, only bytes 1088-1095
 #     change, and it refuses any other input
+#   - payload.py both-slot names the uc-pxx-bootctl pin 2a8a1066 and refuses
+#     a rootfs with another uc-pxx-bootctl
 #   - build.sh refuses a checkout whose kernel/KERNEL_REV.lts is not the
 #     reviewed pin before it does anything else
 # The parts with kernel/mkimage.sh need the cross compiler, mkbootimg, dtc,
@@ -81,6 +83,16 @@ PY
 
 echo "== payload.py: the pin =="
 refuse "check-template with a pin that is not the reviewed one" "the reviewed pin is" $P check-template "$T/Image" "$T/pin.bad"
+
+echo "== payload.py both-slot: the uc-pxx-bootctl pin (the reliable-write build, BOOTCTL-RELWRITE) =="
+grep -qx 'BOTH_SLOT_BOOTCTL_SHA256 = "2a8a106618705be6bead7e26c73ee813f657d9e815b24650f4b3be3ad9d0cfce"' "$HERE/tools/mainline-payload/payload.py" &&
+	ok "the both-slot uc-pxx-bootctl pin is 2a8a1066 (not 11c2afcd)" || bad "the both-slot uc-pxx-bootctl pin is not 2a8a1066"
+mkdir -p "$T/bs/usr/sbin"; printf 'not the binary' > "$T/bs/usr/sbin/uc-pxx-bootctl"
+tar -C "$T/bs" -czf "$T/bs.tar.gz" . && : > "$T/bs.cpio"
+out=$($P both-slot "$T/bs.tar.gz" "$T/bs.cpio" "$HERE" 2>&1)
+case $out in *"not both-slot: rootfs /usr/sbin/uc-pxx-bootctl is not the pinned 2a8a106618705be6bead7e26c73ee813f657d9e815b24650f4b3be3ad9d0cfce"*)
+	ok "a rootfs with another uc-pxx-bootctl is not both-slot (the check names the pin 2a8a1066)";;
+*) bad "both-slot with another uc-pxx-bootctl: $(printf '%s\n' "$out" | grep bootctl | head -2)";; esac
 
 HAVE=1
 for t in "${CROSS}gcc" "${CROSS}ld" "${CROSS}objcopy" mkbootimg fdtget fdtput dtc; do

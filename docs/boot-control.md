@@ -111,8 +111,10 @@ in this order and stops at the first one that fails:
 7. Check the reliable-write precondition of the eMMC, with the lines of
    `uc-pxx-arm-slot` (debugfs is mounted when it is not). It is there for a
    unit whose `uc-pxx-bootctl` is 11c2afcd, which has no check of its own.
-   When the rule does not hold, the hook reads the other slot with
-   `uc-pxx-bootctl status`. If the other slot is a successful fallback
+   When the rule does not hold, the hook reads both slots with
+   `uc-pxx-bootctl status`. If the booted slot is already "successful", the
+   mark writes nothing: the hook logs that the rule failed and goes on to
+   step 8 (the tool says "already successful"). If the other slot is a successful fallback
    (priority above 0, successful), the hook stops: the booted slot stays
    "trying", uses up its tries, and U-Boot starts the other slot. Otherwise
    (both slots "trying", or the other slot disabled) the hook logs a warning

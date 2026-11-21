@@ -180,11 +180,17 @@ reset; mksector 14,0,1 15,7,0; ubootargs _b; touch "$T/run/uc-pxx-slot-b-changed
 echo "== the hook: the reliable-write precondition (owner 2026-11-20) =="
 # hookrw TEXT SECTOR-A SECTOR-B SLOT WANT: the hook with the made-up eMMC as it is now; WANT is "refused"
 # (rc 1, sector unchanged, "NOT marking") or "marked" (rc 0, the booted slot {prio,0,1}, the other slot unchanged,
-# the warning in the log). The made-up eMMC is restored after.
+# the warning in the log) or "noop" (the booted slot is already successful: rc 0, sector unchanged, only the line
+# "... already successful, nothing to write", no "NOT marking" and no warning; review MINOR-1). The made-up eMMC
+# is restored after.
 hookrw() {
 	mksector "$2" "$3"; ubootargs "_$4"; before=$(ab)
 	PATH="$T/bin:$PATH" sh "$T/HOOK.sh" >/dev/null 2>&1; rc=$?
-	if [ "$5" = refused ]; then
+	if [ "$5" = noop ]; then
+		{ [ $rc = 0 ] && [ "$(ab)" = "$before" ] && grep -q "reliable write not confirmed.*already successful, nothing to write" "$T/kmsg" &&
+		  ! grep -q -e "NOT marking" -e "WARNING" "$T/kmsg"; } &&
+			ok "$1: already successful, nothing written, no false NOT marking or warning" || bad "$1 (rc $rc, $before -> $(ab), $(cat "$T/kmsg"))"
+	elif [ "$5" = refused ]; then
 		{ [ $rc = 1 ] && [ "$(ab)" = "$before" ] && grep -q "reliable write not confirmed.*NOT marking" "$T/kmsg"; } &&
 			ok "$1: no mark, sector unchanged" || bad "$1 (rc $rc, $before -> $(ab), $(tail -1 "$T/kmsg"))"
 	else
@@ -202,7 +208,9 @@ for c in "fua0:queue/fua 0" "wt:write_cache write through" "rel10:EN_REL_WR off 
 	for st in "15,7,0 14,0,1 a refused A trying, B successful" "14,0,1 15,7,0 b refused B trying, A successful" \
 		"15,6,0 14,7,0 a marked both trying (a libavb reset), A booted" "15,7,0 0,0,0 a marked A trying, B disabled" \
 		"0,0,0 15,7,0 b marked B trying, A disabled" "15,7,0 0,0,1 a marked A trying, B successful with priority 0" \
-		"15,3,0 14,0,1 a refused A trying 3, B successful 14"; do
+		"15,3,0 14,0,1 a refused A trying 3, B successful 14" \
+		"15,0,1 14,0,1 a noop A successful, B successful (the steady state)" "15,0,1 14,7,0 a noop A successful, B trying" \
+		"14,0,1 15,0,1 b noop B successful, A successful" "0,0,0 15,0,1 b noop B successful, A disabled"; do
 		# shellcheck disable=SC2086 # the words of the case
 		set -- $st; sa=$1 sb=$2 sl=$3 want=$4; shift 4
 		reset

@@ -442,11 +442,14 @@ BOTH_SLOT_INITRAMFS = (
 )
 
 
-# The two binaries of uc-pxx-boot-tools 0.2.0 that are not in this repository:
+# The two binaries of uc-pxx-boot-tools that are not in this repository:
 # uc-pxx-bootctl (built from tools/uc-pxx-bootctl/uc-pxx-bootctl.c, the pin of
-# the recipe; NOT yet in the safety rules) and uc-pxx-update-boot (tsx-aports,
-# the RULES pin). The exact list of boot-control.sha256 in that package.
-BOTH_SLOT_BOOTCTL_SHA256 = "11c2afcd0272f9c989f9825074186a2341d0a33a34e0fe9ebf92cf0081f9efa7"
+# the recipe) and uc-pxx-update-boot (tsx-aports, the RULES pin). The exact
+# list of boot-control.sha256 in that package. uc-pxx-bootctl 2a8a1066 (source
+# 30e73e10, the eMMC reliable-write precondition, BOOTCTL-RELWRITE-2026-11-21)
+# replaces 11c2afcd (0.2.0); the mark hook of this commit needs a package with
+# it (the hook is compared with the file of this commit).
+BOTH_SLOT_BOOTCTL_SHA256 = "2a8a106618705be6bead7e26c73ee813f657d9e815b24650f4b3be3ad9d0cfce"
 UPDATE_BOOT_SHA256 = "4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703"
 BOTH_SLOT_LIST = ("/usr/sbin/uc-pxx-bootctl", "/etc/uc-pxx-mark-boot.sh", "/etc/init.d/uc-pxx-boot-ok",
                   "/usr/sbin/uc-pxx-flash-boot", "/usr/sbin/uc-pxx-arm-slot", "/usr/sbin/uc-pxx-update-boot",

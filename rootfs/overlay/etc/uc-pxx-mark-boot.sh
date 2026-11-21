@@ -97,6 +97,7 @@ fi
 # other slot is a successful fallback (priority > 0, successful): this slot stays trying, its tries run down, and
 # U-Boot starts the other slot. When the other slot is not (both trying after a libavb reset, or the other slot
 # disabled), a left-out mark would use up this slot's tries with no proven slot left: the hook then marks as before.
+# When this slot is already successful, the mark writes nothing: the hook only logs that the rule failed.
 relwrite_why=
 qd=/sys/block/mmcblk0
 if [ "$(cat "$qd/queue/fua" 2>/dev/null)" != 1 ]; then relwrite_why="queue/fua of mmcblk0 is not 1"
@@ -125,12 +126,16 @@ if [ -n "$relwrite_why" ]; then
 	# shellcheck disable=SC2046 # four numbers
 	set -- $(/usr/sbin/uc-pxx-bootctl status 2>&1 | sed -n 's/.*current: A{prio \([0-9]*\) tries [0-9]* succ \([0-9]*\)} B{prio \([0-9]*\) tries [0-9]* succ \([0-9]*\)}.*/\1 \2 \3 \4/p' | head -n 1)
 	set +f
-	if [ "$SLOT" = a ]; then oslot=b op=${3:-0} os=${4:-0}; else oslot=a op=${1:-0} os=${2:-0}; fi
-	if [ "$op" -gt 0 ] && [ "$os" = 1 ]; then
+	if [ "$SLOT" = a ]; then oslot=b ms=${2:-0} op=${3:-0} os=${4:-0}; else oslot=a ms=${4:-0} op=${1:-0} os=${2:-0}; fi
+	if [ "$ms" = 1 ]; then
+		# already successful: the mark below writes nothing (uc-pxx-bootctl: "already successful")
+		log "eMMC reliable write not confirmed: $relwrite_why; slot $SLOT is already successful, nothing to write"
+	elif [ "$op" -gt 0 ] && [ "$os" = 1 ]; then
 		log "eMMC reliable write not confirmed: $relwrite_why; NOT marking: slot $SLOT stays trying, and U-Boot starts slot $oslot (successful) when its tries are used up"
 		exit 1
+	else
+		log "WARNING: eMMC reliable write not confirmed: $relwrite_why; slot $oslot is not a successful fallback, so slot $SLOT is marked anyway (a left-out mark would use up its tries with no proven slot left)"
 	fi
-	log "WARNING: eMMC reliable write not confirmed: $relwrite_why; slot $oslot is not a successful fallback, so slot $SLOT is marked anyway (a left-out mark would use up its tries with no proven slot left)"
 fi
 /usr/sbin/uc-pxx-bootctl mark-successful --expect "$SLOT" --token "$TOKEN"
 rc=$?
