@@ -29,7 +29,13 @@ for s in HOOK ARM; do
 	    -e "s#/proc/device-tree/chosen/u-boot,bootargs#$T/ubootargs#g" \
 	    -e 's/^RUNLEVEL_WAIT_SECS=600/RUNLEVEL_WAIT_SECS=0/' "$src" > "$T/$s.sh"
 done
-printf '#!/bin/sh\nexec %s "$@" --file %s/sector --boot-file %s/boot.img\n' "$UC_PXX_BOOTCTL_RUN" "$T" "$T" > "$T/bin/uc-pxx-bootctl"
+# UC_PXX_BOOTCTL_SYSROOT=1: a uc-pxx-bootctl with its own reliable-write check (newer than 11c2afcd) gets the
+# made-up /sys of this test (--sysfs-root); unset: the binary skips its check (--file), so the hook's check is
+# tested alone (and 11c2afcd, which has no such option, runs too)
+SR=
+[ -n "${UC_PXX_BOOTCTL_SYSROOT:-}" ] && SR=" --sysfs-root $T/sysroot"
+printf '#!/bin/sh\nexec %s "$@" --file %s/sector --boot-file %s/boot.img%s\n' "$UC_PXX_BOOTCTL_RUN" "$T" "$T" "$SR" > "$T/bin/uc-pxx-bootctl"
+mkdir -p "$T/sysroot/sys/kernel"; ln -s "$T/sysblock" "$T/sysroot/sys/block"; ln -s "$T/debug" "$T/sysroot/sys/kernel/debug"
 # the real uc-pxx-slot, reading $T/ubootargs (the stand-in of /proc/device-tree/chosen/u-boot,bootargs).
 # boot.img is the stand-in of the boot partition of the slot that the hook expects.
 sed "s#/proc/device-tree/chosen/u-boot,bootargs#$T/ubootargs#g" "$HERE/overlay/usr/sbin/uc-pxx-slot" > "$T/bin/uc-pxx-slot"
@@ -170,6 +176,91 @@ reset; mksector 14,0,1 15,7,0; ubootargs _b; touch "$T/run/uc-pxx-slot-a-changed
 { [ $rc = 0 ] && [ "$(ab)" = " 14 0 1 0 15 0 1 0" ]; } && ok "slot B started: the marker of slot A does not stop the mark of B" || bad "the A marker stopped B (rc $rc)"
 reset; mksector 14,0,1 15,7,0; ubootargs _b; touch "$T/run/uc-pxx-slot-b-changed"; hook; rc=$?
 { [ $rc = 1 ] && [ "$(ab)" = " 14 0 1 0 15 7 0 0" ]; } && ok "slot B started, the marker uc-pxx-slot-b-changed: no mark" || bad "marked B with its marker present (rc $rc)"
+
+echo "== the hook: the reliable-write precondition (owner 2026-11-20) =="
+# hookrw TEXT SECTOR-A SECTOR-B SLOT WANT: the hook with the made-up eMMC as it is now; WANT is "refused"
+# (rc 1, sector unchanged, "NOT marking") or "marked" (rc 0, the booted slot {prio,0,1}, the other slot unchanged,
+# the warning in the log). The made-up eMMC is restored after.
+hookrw() {
+	mksector "$2" "$3"; ubootargs "_$4"; before=$(ab)
+	PATH="$T/bin:$PATH" sh "$T/HOOK.sh" >/dev/null 2>&1; rc=$?
+	if [ "$5" = refused ]; then
+		{ [ $rc = 1 ] && [ "$(ab)" = "$before" ] && grep -q "reliable write not confirmed.*NOT marking" "$T/kmsg"; } &&
+			ok "$1: no mark, sector unchanged" || bad "$1 (rc $rc, $before -> $(ab), $(tail -1 "$T/kmsg"))"
+	else
+		if [ "$4" = a ]; then want=$(echo "$2" | cut -d, -f1); want=" $want 0 1 0 $(echo "$3" | tr , ' ') 0"
+		else want=$(echo "$3" | cut -d, -f1); want=" $(echo "$2" | tr , ' ') 0 $want 0 1 0"; fi
+		{ [ $rc = 0 ] && [ "$(ab)" = "$want" ] && grep -q "WARNING: eMMC reliable write not confirmed" "$T/kmsg"; } &&
+			ok "$1: marked anyway (no successful fallback), the warning logged" || bad "$1 (rc $rc, $before -> $(ab), want $want)"
+	fi
+	mkemmc
+}
+for c in "fua0:queue/fua 0" "wt:write_cache write through" "rel10:EN_REL_WR off (WR_REL_PARAM 0x10)" \
+	"set0f:WR_REL_SET 0x0f" "sec0:REL_WR_SEC_C 0" "nocsd:no EXT_CSD file" "hex:an EXT_CSD that is not hex" \
+	"nolink:no card link" "nofua:no queue/fua" "short:EXT_CSD of 1022 hex digits"; do
+	k=${c%%:*} txt=${c#*:}
+	for st in "15,7,0 14,0,1 a refused A trying, B successful" "14,0,1 15,7,0 b refused B trying, A successful" \
+		"15,6,0 14,7,0 a marked both trying (a libavb reset), A booted" "15,7,0 0,0,0 a marked A trying, B disabled" \
+		"0,0,0 15,7,0 b marked B trying, A disabled" "15,7,0 0,0,1 a marked A trying, B successful with priority 0" \
+		"15,3,0 14,0,1 a refused A trying 3, B successful 14"; do
+		# shellcheck disable=SC2086 # the words of the case
+		set -- $st; sa=$1 sb=$2 sl=$3 want=$4; shift 4
+		reset
+		case $k in
+		fua0) echo 0 > "$T/sysblock/mmcblk0/queue/fua";;
+		wt) echo "write through" > "$T/sysblock/mmcblk0/queue/write_cache";;
+		rel10) mkcsd 10 1f 01;;
+		set0f) mkcsd 14 0f 01;;
+		sec0) mkcsd 14 1f 00;;
+		nocsd) rm -f "$T/debug/mmc0/mmc0:0001/ext_csd";;
+		hex) echo "zz" > "$T/debug/mmc0/mmc0:0001/ext_csd";;
+		nolink) rm -f "$T/sysblock/mmcblk0/device";;
+		nofua) rm -f "$T/sysblock/mmcblk0/queue/fua";;
+		short) printf '%01022d\n' 0 > "$T/debug/mmc0/mmc0:0001/ext_csd";;
+		esac
+		hookrw "$txt, $*" "$sa" "$sb" "$sl" "$want"
+	done
+done
+# the precondition holds, also with other bits of WR_REL_PARAM set: marks, no warning
+reset; mkcsd 15 1f 01; hook; rc=$?
+{ [ $rc = 0 ] && marked && ! grep -q "reliable write" "$T/kmsg"; } && ok "WR_REL_PARAM 0x15: marks, no warning" || bad "WR_REL_PARAM 0x15 (rc $rc)"
+mkemmc
+reset; hook; rc=$?
+{ [ $rc = 0 ] && marked && ! grep -q "reliable write" "$T/kmsg"; } && ok "the values of units 2 and 4: marks, no warning" || bad "units 2/4 values (rc $rc)"
+# debugfs not mounted: the hook mounts it (as uc-pxx-arm-slot), then reads EXT_CSD
+reset; mv "$T/debug/mmc0/mmc0:0001/ext_csd" "$T/ext_csd.away"; : > "$T/mounts"
+printf '#!/bin/sh\necho "$*" >> %s/mount.log\n[ "$*" = "-t debugfs debugfs %s/debug" ] && mv %s/ext_csd.away %s/debug/mmc0/mmc0:0001/ext_csd\nexit 0\n' "$T" "$T" "$T" "$T" > "$T/bin/mount"
+chmod 755 "$T/bin/mount"; rm -f "$T/mount.log"; hook; rc=$?
+{ [ $rc = 0 ] && marked && [ "$(cat "$T/mount.log" 2>/dev/null)" = "-t debugfs debugfs $T/debug" ]; } && ok "debugfs not mounted: the hook mounts it, then marks" || bad "debugfs mount (rc $rc, $(cat "$T/mount.log" 2>/dev/null))"
+reset; mv "$T/debug/mmc0/mmc0:0001/ext_csd" "$T/ext_csd.away"; : > "$T/mounts"
+printf '#!/bin/sh\necho "$*" >> %s/mount.log\nexit 32\n' "$T" > "$T/bin/mount"; rm -f "$T/mount.log"; hook; rc=$?
+{ [ $rc = 1 ] && unchanged && [ -s "$T/mount.log" ]; } && ok "debugfs cannot be mounted: no mark (B successful), sector unchanged" || bad "debugfs mount failure (rc $rc)"
+rm -f "$T/bin/mount" "$T/ext_csd.away"; mkemmc
+# a status that cannot be read (an invalid sector): counts as no fallback; uc-pxx-bootctl then refuses the mark itself
+reset; echo 0 > "$T/sysblock/mmcblk0/queue/fua"; printf 'X' | dd of="$T/sector" bs=1 seek=1 conv=notrunc 2>/dev/null
+cp "$T/sector" "$T/sector.before"; hook; rc=$?
+{ [ $rc = 1 ] && cmp -s "$T/sector" "$T/sector.before"; } && ok "precondition fails and the sector is invalid: no write (uc-pxx-bootctl refuses)" || bad "invalid sector (rc $rc)"
+mkemmc
+# the place of the check: after the lock and the marker, right before the mark; the same reads as uc-pxx-arm-slot
+ll=$(grep -n '^exec 9>/run/uc-pxx-abdata.lock' "$HOOK" | cut -d: -f1)
+ml=$(grep -n '^if \[ -e "/run/uc-pxx-slot-\$SLOT-changed" \]' "$HOOK" | cut -d: -f1)
+pl=$(grep -n '^relwrite_why=$' "$HOOK" | cut -d: -f1)
+bl=$(grep -n '^/usr/sbin/uc-pxx-bootctl mark-successful' "$HOOK" | cut -d: -f1)
+{ [ -n "$ll" ] && [ -n "$ml" ] && [ -n "$pl" ] && [ -n "$bl" ] && [ "$ll" -lt "$pl" ] && [ "$ml" -lt "$pl" ] && [ "$pl" -lt "$bl" ]; } &&
+	ok "the hook checks after the lock and the marker, right before the mark" || bad "the place of the check ($ll $ml $pl $bl)"
+same=0
+for l in 'xcsd=$dbg/${card%%:*}/$card/ext_csd' '[ -r "$xcsd" ] || grep -qs " $dbg debugfs " /proc/mounts || mount -t debugfs debugfs "$dbg" 2>/dev/null' \
+	"ec=\$(tr -d '\\n' < \"\$xcsd\" 2>/dev/null)" 'case $ec in *[!0-9a-fA-F]*) ec=;; esac' \
+	"csd() { printf '%d' \"0x\$(printf '%s' \"\$ec\" | cut -c\$(( \$1 * 2 + 1 ))-\$(( \$1 * 2 + 2 )))\"; }" \
+	'card=$(readlink -f "$qd/device" 2>/dev/null); card=${card##*/}' 'qd=/sys/block/mmcblk0' 'dbg=/sys/kernel/debug'; do
+	if sed 's/^[[:space:]]*//' "$HOOK" | grep -qxF "$l" && sed 's/^[[:space:]]*//' "$ARM" | grep -qxF "$l"; then :; else same=1; echo "    not in both: $l"; fi
+done
+[ $same = 0 ] && ok "the hook reads the card, debugfs and EXT_CSD with the lines of uc-pxx-arm-slot" || bad "the hook and uc-pxx-arm-slot read EXT_CSD differently"
+for v in '\$(( \$(csd 166) & 4 ))' '"\$(csd 167)" !*= 31' '"\$(csd 222)" !*= 1 ' \
+	'"\$(cat "\$qd/queue/fua" 2>/dev/null)" !*= 1 ' '"\$(cat "\$qd/queue/write_cache" 2>/dev/null)" !*= "write back"' \
+	'\${#ec} -[lg][te] 1024'; do
+	grep -q "$v" "$HOOK" && grep -q "$v" "$ARM" && ok "the same value test in both: $v" || bad "the value test differs: $v"
+done
 
 echo "== uc-pxx-arm-slot =="
 reset; mksector 15,0,1 14,0,1

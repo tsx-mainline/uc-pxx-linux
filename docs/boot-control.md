@@ -47,13 +47,35 @@ uc-pxx-bootctl arm-trying --slot a
   image that is in a boot partition.
 - `arm-trying` sets slot A to "trying" (priority 15, tries 7, successful 0).
   It requires slot B to be "successful" with priority 1 to 14.
-- No command changes the bytes of slot B.
+- No command changes the bytes of the other slot (`mark-successful`: the
+  slot that is not marked; `arm-trying`: slot B).
 - Every write checks the metadata first (magic, version, reserved bytes,
   big-endian CRC, legal slot states, at least one slot bootable). The tool
   keeps a copy of the sector and reads it back after the write.
+- The last check before a write of the eMMC is the reliable-write
+  precondition (owner 2026-11-20), the rule of `uc-pxx-arm-slot`:
+  `/sys/block/mmcblk0/queue/fua` 1, `queue/write_cache` "write back", and in
+  the card's EXT_CSD (`/sys/kernel/debug/<host>/<card>/ext_csd`, the card
+  of `/sys/block/mmcblk0/device`; 1024 hex digits and a newline) EN_REL_WR
+  set (bit 2 of byte 166), WR_REL_SET (byte 167) 0x1f and REL_WR_SEC_C
+  (byte 222) 1. The tool reads it three times, 100 ms apart, before it
+  gives up. It does not mount debugfs: OpenRC's `sysfs` service mounts it
+  at boot. When the rule does not hold:
+  - `arm-trying` refuses (exit 1, nothing written).
+  - `mark-successful` refuses (exit 1, nothing written) when the other slot
+    is a successful fallback (priority above 0, successful). The slot stays
+    "trying", uses up its tries, and U-Boot starts the other slot.
+  - When the other slot is not a successful fallback (both slots "trying"
+    after a reset of the metadata by U-Boot, or the other slot disabled),
+    `mark-successful` marks the slot as before and logs a warning. A refusal
+    there would use up the tries of both slots, and then no slot can boot.
+  - `status` does not read the rule.
 - Exit status: 0 done or nothing to do. 1 refused, the sector is unchanged.
   2 I/O error, the original sector was verified. 3 state unknown.
-- `--dry-run` and `--file PATH` (a 512-byte sector image) are for tests.
+- `--dry-run`, `--file PATH` (a 512-byte sector image), `--boot-file PATH`
+  and `--sysfs-root DIR` (a made-up `/sys` for the reliable-write check) are
+  for tests. The tool refuses `--boot-file` and `--sysfs-root` without
+  `--file`. `--dry-run` runs the reliable-write check too.
 
 ### uc-pxx-mark-boot
 
@@ -86,7 +108,17 @@ in this order and stops at the first one that fails:
 6. Take the lock `/run/uc-pxx-abdata.lock` without waiting. Stop when the
    flash wrapper or `uc-pxx-arm-slot` holds it, or when
    `/run/uc-pxx-slot-<slot>-changed` exists for the booted slot.
-7. Run `uc-pxx-bootctl mark-successful --expect <slot> --token <build
+7. Check the reliable-write precondition of the eMMC, with the lines of
+   `uc-pxx-arm-slot` (debugfs is mounted when it is not). It is there for a
+   unit whose `uc-pxx-bootctl` is 11c2afcd, which has no check of its own.
+   When the rule does not hold, the hook reads the other slot with
+   `uc-pxx-bootctl status`. If the other slot is a successful fallback
+   (priority above 0, successful), the hook stops: the booted slot stays
+   "trying", uses up its tries, and U-Boot starts the other slot. Otherwise
+   (both slots "trying", or the other slot disabled) the hook logs a warning
+   and goes on to step 8, because a slot that is never marked uses up its
+   tries and then no slot can boot.
+8. Run `uc-pxx-bootctl mark-successful --expect <slot> --token <build
    token>`. The slot is the one that U-Boot started (`uc-pxx-slot`). Without
    it (a RAM boot) the hook stops before step 3 and marks nothing.
    On exit status 3 the hook lights the red status LED.
@@ -171,9 +203,11 @@ reliable-write precondition of the eMMC (owner 2026-11-20): `queue/fua` 1 and
 mmc debugfs file `ext_csd`; debugfs is mounted when it is not) EN_REL_WR set
 (bit 2 of byte 166), WR_REL_SET (byte 167) 0x1f and REL_WR_SEC_C (byte 222) 1,
 the values of units 2 and 4. Any other value, or a value that cannot be read:
-exit 1, nothing changed. (`uc-pxx-bootctl` has no such check of its own: review
-BOOTCTL-11c2afcd I-1. The mark hook and `uc-pxx-flash-boot` call it without
-this check; a change of the binary or of those callers is its own review.)
+exit 1, nothing changed. (`uc-pxx-bootctl` 11c2afcd has no such check of its
+own: review BOOTCTL-11c2afcd I-1. The newer binary checks the same rule before
+each write, and the mark hook checks it before the mark; see above.
+`uc-pxx-flash-boot` arms with `uc-pxx-bootctl arm-trying`, so with the newer
+binary its arm checks the rule too.)
 
 The marker stays until the next boot. The hook of this boot never marks
 slot A again. The next boot marks A when it is healthy, because the token has
@@ -439,7 +473,19 @@ The script builds with `-O2 -Wall -Wextra -Werror -static` and runs
 `tools/uc-pxx-bootctl/test.py` under qemu. The test checks the output of the
 tool with its own code, not with the logic of the tool. It uses synthetic
 sectors (bad CRC byte order, illegal slot states, no bootable slot, token
-cases). Give captured real sectors with `SECTORS=DIR` (files `*.bin`).
+cases) and made-up `/sys` folders for the reliable-write precondition (every
+refusal, the mark without a successful fallback, and the same results as
+without the check when the rule holds). Give captured real sectors with
+`SECTORS=DIR` (files `*.bin`).
+
+`tools/uc-pxx-bootctl/faults/` has two more host tests (x86-64, never on a
+panel; the commands are at the top of each file). `faults.py` runs a host
+build on its real device path through an `LD_PRELOAD` shim (`shim.c`) that
+moves the fixed `/sys` and `/dev` paths into a folder, adds faults (a value
+that cannot be read, a value that changes after the check, a write error, a
+process that dies in the middle of the sector) and records the order of the
+calls. `torn.py` builds every torn sector of every write of the tool from
+every pair of legal slot states and counts the valid ones.
 
 Two more tests use the binary. `kernel/tests/test-mkimage.sh` checks that the
 embedded device tree has the token and that the header name equals it.
@@ -449,6 +495,11 @@ sector file. Give it a program that runs on the host:
 ```
 UC_PXX_BOOTCTL_RUN="qemu-aarch64-static ./uc-pxx-bootctl-aarch64" sh rootfs/tests/test-mark-boot.sh
 ```
+
+With `UC_PXX_BOOTCTL_SYSROOT=1` the binary gets the made-up `/sys` of the
+test too (`--sysfs-root`), so its own reliable-write check runs with the
+check of the hook. Without it the test runs the check of the hook alone (and
+also runs with 11c2afcd, which has no `--sysfs-root`).
 
 Two tests check the service `uc-pxx-boot-ok` with a stub hook.
 `rootfs/tests/test-boot-ok.sh` runs `start` and `stop` with stub OpenRC
