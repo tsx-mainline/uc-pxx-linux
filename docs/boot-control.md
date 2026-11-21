@@ -201,8 +201,8 @@ decision"). The hooks of `board.sh` act on it:
 
 | Decision | `tsx_board_pre_update` | `tsx_board_post_update` | After the install |
 |---|---|---|---|
-| 1 (a restart follows) | `uc-pxx-arm-slot`: slot A "trying" {15,7,0}, the marker `/run/uc-pxx-slot-a-changed` | `uc-pxx-post-update` (below) | The restart by the restart rule, after status 0 only |
-| 0 (no restart) | Only the slot-A check of `uc-pxx-arm-slot` (read only, `tsx_board_slot_a_check`): nothing is armed, no marker | Nothing (status 0) | No restart. This install does not change the A/B state: slot A stays as it was (normally "successful"; "trying" when an earlier install of this boot armed it), and the boot-marking hook and the LED are not changed by it |
+| 1 (the install needs a restart) | `uc-pxx-arm-slot`: slot A "trying" {15,7,0}, the marker `/run/uc-pxx-slot-a-changed` | `uc-pxx-post-update` (below) | The restart by the restart rule, after status 0 only |
+| 0 (the install needs no restart) | Only the slot-A check of `uc-pxx-arm-slot` (read only, `tsx_board_slot_a_check`): nothing is armed, no marker | Nothing (status 0) | No restart. This install does not change the A/B state: slot A stays as it was (normally "successful"; "trying" when an earlier install of this boot armed it), and the boot-marking hook and the LED are not changed by it |
 
 An update with no restart is a plain `apk upgrade`, as on a plain Alpine
 system: the packages that it changes take effect without a restart, so

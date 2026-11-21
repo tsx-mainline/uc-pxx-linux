@@ -296,7 +296,7 @@ printf '%s\n' "$INFO_KERNEL" > "$T/info.next"
 run now >/dev/null
 eq "$(order)" "APK ARM UB BC REBOOT" "the board step arms slot A, writes boot_a and checks before the restart"
 eq "$(field post_update)/$(field last_result)" "/ok" "nothing open"
-grep -q 'apk changed a package that needs a restart, although the check listed none: restart decision 1 (uc-pxx-kernel-lts' "$T/log" && ok "the log names the package" || bad "no log line of the safety net"
+grep 'apk changed a package that needs a restart, although the check listed none: restart decision 1 (' "$T/log" | grep -q 'uc-pxx-kernel-lts' && ok "the log names the package" || bad "no log line of the safety net"
 
 echo "== the safety net, AUTO_RESTART off: armed, no restart, restart required =="
 start_font
