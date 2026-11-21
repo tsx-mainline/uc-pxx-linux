@@ -6,7 +6,8 @@
 # marker /run/uc-pxx-slot-a-changed (the hook of THIS boot then never marks), arms slot A trying and proves
 # the exact state A{15,7,0}. The next boot marks A again when it is healthy.
 # Exit: 0 armed and verified | 1 refused or failed (also: the running system is not slot A or its root is not
-# system_a, the slot-A guard below), nothing is changed by this script | 3 A/B STATE UNKNOWN.
+# system_a, the slot-A guard below; or the eMMC does not meet the reliable-write precondition below), nothing is
+# changed by this script | 3 A/B STATE UNKNOWN.
 set -u
 
 say() { echo "uc-pxx-arm-slot: $*" >&2; echo "uc-pxx-arm-slot: $*" > /dev/kmsg; }
@@ -42,6 +43,28 @@ for gu in /sys/class/block/mmcblk*p*/uevent; do
 done
 [ -n "$groot" ] && [ "$groot" = "$gsys" ] ||
 	die "the running root file system (${groot:-unknown}) is not system_a (${gsys:-not found}), do NOT change system_a or boot_a from here"
+# The reliable-write precondition (owner 2026-11-20: "you must ensure [both slots unbootable] is impossible";
+# RULES.md, the cardinal rule: an A/B write is a reliable write only with both). The queue of mmcblk0 must have
+# FUA on and the write cache "write back", and the card's EXT_CSD must have reliable writes on: EN_REL_WR (bit 2 of
+# WR_REL_PARAM, byte 166), WR_REL_SET (byte 167) 0x1f, REL_WR_SEC_C (byte 222) 1 (the values of units 2 and 4).
+# EXT_CSD comes from the mmc debugfs file (debugfs is mounted here when it is not). Any other value, or a value
+# that cannot be read: refused, before the lock, the marker and any write.
+qd=/sys/block/mmcblk0
+[ "$(cat "$qd/queue/fua" 2>/dev/null)" = 1 ] || die "queue/fua of mmcblk0 is not 1: no reliable A/B write, do NOT change system_a or boot_a"
+[ "$(cat "$qd/queue/write_cache" 2>/dev/null)" = "write back" ] || die "queue/write_cache of mmcblk0 is not write back: no reliable A/B write, do NOT change system_a or boot_a"
+card=$(readlink -f "$qd/device" 2>/dev/null); card=${card##*/}
+case $card in mmc[0-9]*:*) ;; *) die "the card of mmcblk0 cannot be named (${card:-none}), do NOT change system_a or boot_a";; esac
+dbg=/sys/kernel/debug
+xcsd=$dbg/${card%%:*}/$card/ext_csd
+[ -r "$xcsd" ] || grep -qs " $dbg debugfs " /proc/mounts || mount -t debugfs debugfs "$dbg" 2>/dev/null
+ec=$(tr -d '\n' < "$xcsd" 2>/dev/null)
+case $ec in *[!0-9a-fA-F]*) ec=;; esac
+[ ${#ec} -ge 1024 ] || die "EXT_CSD of $card cannot be read ($xcsd), do NOT change system_a or boot_a"
+csd() { printf '%d' "0x$(printf '%s' "$ec" | cut -c$(( $1 * 2 + 1 ))-$(( $1 * 2 + 2 )))"; }
+[ $(( $(csd 166) & 4 )) = 4 ] || die "EXT_CSD EN_REL_WR is off (WR_REL_PARAM $(csd 166)): no reliable A/B write, do NOT change system_a or boot_a"
+[ "$(csd 167)" = 31 ] || die "EXT_CSD WR_REL_SET is $(csd 167), not 0x1f: no reliable A/B write, do NOT change system_a or boot_a"
+[ "$(csd 222)" = 1 ] || die "EXT_CSD REL_WR_SEC_C is $(csd 222), not 1: no reliable A/B write, do NOT change system_a or boot_a"
+
 exec 9>/run/uc-pxx-abdata.lock
 i=0   # busybox flock has no -w: poll for up to 600 s
 until flock -n 9; do i=$((i + 1)); [ $i -ge 600 ] && die "could not take the A/B lock"; sleep 1; done

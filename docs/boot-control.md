@@ -165,6 +165,16 @@ status 0 means armed. Exit status 1 means the call failed, and the caller
 must not change `system_a` or `boot_a`. Exit status 3 means the state is
 unknown: the script lights the red status LED, and nobody may reboot.
 
+Before the lock, the marker and any write, the helper checks the
+reliable-write precondition of the eMMC (owner 2026-11-20): `queue/fua` 1 and
+`queue/write_cache` "write back" of mmcblk0, and in the card's EXT_CSD (the
+mmc debugfs file `ext_csd`; debugfs is mounted when it is not) EN_REL_WR set
+(bit 2 of byte 166), WR_REL_SET (byte 167) 0x1f and REL_WR_SEC_C (byte 222) 1,
+the values of units 2 and 4. Any other value, or a value that cannot be read:
+exit 1, nothing changed. (`uc-pxx-bootctl` has no such check of its own: review
+BOOTCTL-11c2afcd I-1. The mark hook and `uc-pxx-flash-boot` call it without
+this check; a change of the binary or of those callers is its own review.)
+
 The marker stays until the next boot. The hook of this boot never marks
 slot A again. The next boot marks A when it is healthy, because the token has
 not changed when only `system_a` changed.

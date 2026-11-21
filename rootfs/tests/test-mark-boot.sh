@@ -21,7 +21,8 @@ mkdir -p "$T/run" "$T/etc" "$T/bin"
 # the scripts with their fixed paths moved into $T
 for s in HOOK ARM; do
 	eval "src=\$$s"
-	sed -e "s#> /dev/kmsg#>> /dev/kmsg#" -e "s#/run/#$T/run/#g" -e "s#/etc/#$T/etc/#g" -e "s#/proc/cmdline#$T/cmdline#g" \
+	sed -e "s#/sys/block/#$T/sysblock/#g" -e "s#/sys/kernel/debug#$T/debug#g" -e "s#/proc/mounts#$T/mounts#g" \
+	    -e "s#> /dev/kmsg#>> /dev/kmsg#" -e "s#/run/#$T/run/#g" -e "s#/etc/#$T/etc/#g" -e "s#/proc/cmdline#$T/cmdline#g" \
 	    -e "s#/proc/uptime#$T/uptime#g" -e "s#/proc/sys/kernel/tainted#$T/tainted#g" \
 	    -e "s#/dev/kmsg#$T/kmsg#g" -e "s#/sys/class/#$T/sys/#g" -e "s#/usr/sbin/uc-pxx-bootctl#$T/bin/uc-pxx-bootctl#g" \
 	    -e "s#/usr/sbin/uc-pxx-slot#$T/bin/uc-pxx-slot#g" -e "s#/proc/self/mountinfo#$T/mountinfo#g" \
@@ -36,6 +37,20 @@ printf '#!/bin/sh\n[ -e "%s/net-up" ] && echo "    inet 192.0.2.10/24"\nexit 0\n
 printf '#!/bin/sh\n[ -e "%s/sshd-up" ]\n' "$T" > "$T/bin/pidof"
 chmod 755 "$T"/bin/*
 echo "100.00 100.00" > "$T/uptime"; echo 0 > "$T/tainted"
+# the eMMC queue and the card's EXT_CSD (the reliable-write precondition of uc-pxx-arm-slot): the values of units 2 and 4
+mkcsd() {  # mkcsd WR_REL_PARAM WR_REL_SET REL_WR_SEC_C (hex bytes 166, 167, 222)
+	python3 -I - "$T/debug/mmc0/mmc0:0001/ext_csd" "$1" "$2" "$3" <<'PY'
+import sys
+b = bytearray(512); b[166] = int(sys.argv[2], 16); b[167] = int(sys.argv[3], 16); b[222] = int(sys.argv[4], 16)
+open(sys.argv[1], "w").write(b.hex() + "\n")
+PY
+}
+mkemmc() {
+	rm -rf "$T/sysblock" "$T/cards" "$T/debug"; mkdir -p "$T/sysblock/mmcblk0/queue" "$T/cards/mmc0:0001" "$T/debug/mmc0/mmc0:0001"
+	echo 1 > "$T/sysblock/mmcblk0/queue/fua"; echo "write back" > "$T/sysblock/mmcblk0/queue/write_cache"
+	ln -s "$T/cards/mmc0:0001" "$T/sysblock/mmcblk0/device"; mkcsd 14 1f 01; echo "debugfs $T/debug debugfs rw 0 0" > "$T/mounts"
+}
+mkemmc
 
 # sector A B: "prio,tries,succ" for each slot, valid CRC (big-endian)
 mksector() {
@@ -197,6 +212,25 @@ reset; mksector 15,0,1 14,0,1; ubootargs _b; mv "$T/bin/uc-pxx-slot" "$T/bin/uc-
 PATH="$T/bin:$PATH" sh "$T/ARM.sh" >/dev/null 2>&1; rc=$?
 mv "$T/bin/uc-pxx-slot.x" "$T/bin/uc-pxx-slot"
 { [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 0 1 0" ]; } && ok "no uc-pxx-slot program, slot B: still refused" || bad "arm-slot in slot B without uc-pxx-slot (rc $rc, $(ab))"
+echo "== uc-pxx-arm-slot: the reliable-write precondition (owner 2026-11-20) =="
+armfail() {  # armfail TEXT: arm-slot refuses, the sector and the marker are unchanged
+	PATH="$T/bin:$PATH" sh "$T/ARM.sh" > "$T/arm.out" 2>&1; rc=$?
+	{ [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 0 1 0" ] && [ ! -e "$T/run/uc-pxx-slot-a-changed" ]; } && ok "$1: refused before the lock and the marker, sector unchanged" || bad "$1 (rc $rc, $(ab), $(cat "$T/arm.out"))"
+	mkemmc
+}
+reset; mksector 15,0,1 14,0,1; echo 0 > "$T/sysblock/mmcblk0/queue/fua"; armfail "queue/fua 0"
+reset; mksector 15,0,1 14,0,1; echo "write through" > "$T/sysblock/mmcblk0/queue/write_cache"; armfail "write_cache write through"
+reset; mksector 15,0,1 14,0,1; mkcsd 10 1f 01; armfail "EN_REL_WR off (WR_REL_PARAM 0x10)"
+reset; mksector 15,0,1 14,0,1; mkcsd 14 0f 01; armfail "WR_REL_SET 0x0f"
+reset; mksector 15,0,1 14,0,1; mkcsd 14 1f 00; armfail "REL_WR_SEC_C 0"
+reset; mksector 15,0,1 14,0,1; rm -f "$T/debug/mmc0/mmc0:0001/ext_csd"; armfail "no EXT_CSD file"
+reset; mksector 15,0,1 14,0,1; echo "zz" > "$T/debug/mmc0/mmc0:0001/ext_csd"; armfail "an EXT_CSD that is not hex"
+reset; mksector 15,0,1 14,0,1; rm -f "$T/sysblock/mmcblk0/device"; armfail "no card link"
+reset; mksector 15,0,1 14,0,1; rm -f "$T/sysblock/mmcblk0/queue/fua"; armfail "no queue/fua"
+reset; mksector 15,0,1 14,0,1; mkcsd 15 1f 01
+PATH="$T/bin:$PATH" sh "$T/ARM.sh" >/dev/null 2>&1; rc=$?
+{ [ $rc = 0 ] && unchanged; } && ok "WR_REL_PARAM 0x15 (EN_REL_WR set with other bits): arms" || bad "arm-slot with WR_REL_PARAM 0x15 (rc $rc)"
+mkemmc
 # the guard's slot rule equals uc-pxx-slot's (the same words give the same answer)
 for w in "_a" "_b" "" "_a _a" "_a _b" "_c" "a"; do
 	set -f; ubootargs $w; set +f
