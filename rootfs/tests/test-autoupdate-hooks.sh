@@ -62,7 +62,7 @@ case "\$1 \${2:-}" in
 	[ -f "$T/info.next" ] && mv "$T/info.next" "$T/info.txt"
 	exit "\$(cat "$T/apk.rc" 2>/dev/null || echo 0)";;
 "info -v") cat "$T/info.txt" 2>/dev/null; exit 0;;
-"fetch -o") echo FETCH >> "$T/order"; exit "\$(cat "$T/fetch.rc" 2>/dev/null || echo 0)";;
+"fetch --no-logfile") echo FETCH >> "$T/order"; echo "\$*" > "$T/fetch.args"; exit "\$(cat "$T/fetch.rc" 2>/dev/null || echo 0)";;
 esac
 exit 0
 EOF
@@ -70,7 +70,17 @@ chmod +x "$T/bin/apk"
 
 # The classifier of the restart class by files (board.sh: TSX_RESTART_BY_FILES=on): a stub that
 # prints the decision of $T/rclass.out (tsx-linux-common tests the real one).
-printf '#!/bin/sh\necho RC >> "%s/order"\necho "$*" > "%s/rclass.args"\necho "decision $(cat "%s/rclass.out" 2>/dev/null || echo 0)"\n' "$T" "$T" "$T" > "$T/bin/rclass"
+# Its exit status is the decision: 10 = 0, else 1. "owned" (the installed files, no fetch) comes first.
+cat > "$T/bin/rclass" <<EOF
+#!/bin/sh
+echo RC >> "$T/order"
+case "\$*" in
+*" owned "*) echo "\$*" > "$T/rclass.owned.args"; [ "\$(cat "$T/rclass.owned" 2>/dev/null)" = 1 ] && exit 1; exit 10;;
+esac
+echo "\$*" > "$T/rclass.args"
+[ "\$(cat "$T/rclass.out" 2>/dev/null || echo 0)" = 1 ] && { echo "decision 1"; exit 1; }
+echo "decision 0"; exit 10
+EOF
 chmod +x "$T/bin/rclass"
 
 # The shell for tsx-autoupdate: one that runs the reboot stub of PATH.
@@ -135,7 +145,7 @@ start() {
 	printf '(1/1) Upgrading uc-pxx-kernel-lts (6.18.54_git20261025-r0 -> 6.18.54_git20261025-r1)\n' > "$T/sim.txt"
 	echo 0 > "$T/arm.rc"; echo 0 > "$T/apk.rc"; echo "$1" > "$T/ub.rc"; echo 0 > "$T/bc.rc"
 	printf '%s\n' "$TRYING" > "$T/ab.txt"
-	printf '%s\n' "$INFO" > "$T/info.txt"; rm -f "$T/info.next" "$T/rclass.out" "$T/rclass.args" "$T/fetch.rc"
+	printf '%s\n' "$INFO" > "$T/info.txt"; rm -f "$T/info.next" "$T/rclass.out" "$T/rclass.args" "$T/rclass.owned" "$T/rclass.owned.args" "$T/fetch.rc" "$T/fetch.args"
 	slot a
 }
 # start_font: a fresh state with only libfontenc pending (no restart needed)
@@ -225,7 +235,7 @@ eq "$(order)/$(field post_update)" "ARM APK ARM UB BC/hold 40" "slot A successfu
 
 echo "== a changed reviewed file: held (41), nothing armed or written after the upgrade =="
 start 0
-cp "$T/list" "$T/list.good"; sed -i 's/^\(.\)/0/' "$T/list"
+cp "$T/list" "$T/list.good"; sed -i 's/^./x/' "$T/list"   # never a valid hex digit (a 0 could be the digit already)
 run now >/dev/null
 eq "$(order)/$(field post_update)" "ARM APK/hold 41" "41: the post step armed nothing and wrote nothing"
 cp "$T/list.good" "$T/list"
@@ -260,7 +270,7 @@ fi
 echo "== no restart needed (only libfontenc): no arm, no board step, no restart =="
 start_font
 run now >/dev/null
-eq "$(order)" "RC APK" "the classifier, then only apk upgrade: no arm, no write of boot_a, no A/B check, no restart"
+eq "$(order)" "RC FETCH RC APK" "the classifier, then only apk upgrade: no arm, no write of boot_a, no A/B check, no restart"
 eq "$(field post_update)/$(field last_result)/$(field restart_required)" "/ok/0" "nothing open, last_result ok, no restart required"
 grep -q 'restart decision 0' "$T/log" && ok "the log names the restart decision 0" || bad "no log line of the restart decision"
 grep -q 'this install does not arm slot A' "$T/log" && ok "the pre hook logs that slot A is not armed" || bad "no log line of the pre hook"
@@ -271,7 +281,7 @@ echo "== no restart needed, AUTO_RESTART on, the tick in the window: the same ==
 start_font
 printf 'MODE=auto\nAUTO_RESTART=on\nWINDOW=00:00-23:59\n' > "$T/autoupdate.conf"; echo blank > "$T/idled"
 run >/dev/null
-eq "$(order)" "RC APK" "the tick: the classifier, then only apk upgrade"
+eq "$(order)" "RC FETCH RC APK" "the tick: the classifier, then only apk upgrade"
 printf 'MODE=manual\nAUTO_RESTART=on\n' > "$T/autoupdate.conf"
 
 echo "== no restart needed, the environment says TSX_UPDATE_RESTART=0 or 1: not used =="
@@ -280,7 +290,7 @@ TSX_UPDATE_RESTART=0 run now >/dev/null
 eq "$(order)" "ARM APK ARM UB BC REBOOT" "a kernel update with TSX_UPDATE_RESTART=0 in the environment: armed as before"
 start_font
 TSX_UPDATE_RESTART=1 run now >/dev/null
-eq "$(order)" "RC APK" "a plain update with TSX_UPDATE_RESTART=1 in the environment: no arm"
+eq "$(order)" "RC FETCH RC APK" "a plain update with TSX_UPDATE_RESTART=1 in the environment: no arm"
 
 echo "== no restart needed, the system runs from slot B: nothing installs =="
 start_font
@@ -294,14 +304,14 @@ echo "== no restart needed, apk upgrade fails: no arm, no board step, no restart
 start_font
 echo 1 > "$T/apk.rc"
 run now >/dev/null
-eq "$(order)" "RC APK" "a failed plain upgrade: nothing armed"
+eq "$(order)" "RC FETCH RC APK" "a failed plain upgrade: nothing armed"
 eq "$(field post_update)/$(field last_result)" "/apk upgrade rc=1" "nothing open, the failed upgrade in last_result"
 
 echo "== the safety net: apk changes the kernel package although only libfontenc was pending =="
 start_font
 printf '%s\n' "$INFO_KERNEL" > "$T/info.next"
 run now >/dev/null
-eq "$(order)" "RC APK ARM UB BC REBOOT" "the board step arms slot A, writes boot_a and checks before the restart"
+eq "$(order)" "RC FETCH RC APK ARM UB BC REBOOT" "the board step arms slot A, writes boot_a and checks before the restart"
 eq "$(field post_update)/$(field last_result)" "/ok" "nothing open"
 grep 'apk changed a package that needs a restart, although the check listed none: restart decision 1 (' "$T/log" | grep -q 'uc-pxx-kernel-lts' && ok "the log names the package" || bad "no log line of the safety net"
 
@@ -310,14 +320,14 @@ start_font
 printf '%s\n' "$INFO_KERNEL" > "$T/info.next"
 printf 'MODE=manual\nAUTO_RESTART=off\n' > "$T/autoupdate.conf"
 run now >/dev/null
-eq "$(order)/$(field restart_required)" "RC APK ARM UB BC/1" "armed before any restart, the restart waits"
+eq "$(order)/$(field restart_required)" "RC FETCH RC APK ARM UB BC/1" "armed before any restart, the restart waits"
 printf 'MODE=manual\nAUTO_RESTART=on\n' > "$T/autoupdate.conf"
 
 echo "== the safety net, the board step fails (21): held, no restart =="
 start_font
 printf '%s\n' "$INFO_KERNEL" > "$T/info.next"; echo 21 > "$T/ub.rc"
 run now >/dev/null
-eq "$(order)/$(field post_update)" "RC APK ARM UB/hold 21" "no restart, held"
+eq "$(order)/$(field post_update)" "RC FETCH RC APK ARM UB/hold 21" "no restart, held"
 : > "$T/order"; echo 0 > "$T/ub.rc"
 run post-update >/dev/null 2>&1
 eq "$(order)/$(field post_update)/$(field restart_required)" "ARM UB BC//1" "post-update by hand: the full step, restart required"
@@ -326,7 +336,7 @@ echo "== the safety net, the arm refuses in the board step (arm 1, valid A/B): r
 start_font
 printf '%s\n' "$INFO_KERNEL" > "$T/info.next"; echo 1 > "$T/arm.rc"
 run now >/dev/null
-eq "$(order)/$(field post_update)/$(cat "$T/run/restart-block" 2>/dev/null)" "RC APK ARM BC/retry 1/hold retry 1" "no restart, the next install tries again, the Restart button blocked"
+eq "$(order)/$(field post_update)/$(cat "$T/run/restart-block" 2>/dev/null)" "RC FETCH RC APK ARM BC/retry 1/hold retry 1" "no restart, the next install tries again, the Restart button blocked"
 : > "$T/order"; echo 0 > "$T/arm.rc"; : > "$T/sim.txt"
 run now >/dev/null
 eq "$(order)/$(field post_update)" "ARM UB BC REBOOT/" "the new try: arm, write, check, restart"
@@ -335,7 +345,7 @@ echo "== the safety net: apk info -v prints nothing after the upgrade =="
 start_font
 : > "$T/info.next"
 run now >/dev/null
-eq "$(order)" "RC APK ARM UB BC REBOOT" "an empty list counts as a change that needs a restart"
+eq "$(order)" "RC FETCH RC APK ARM UB BC REBOOT" "an empty list counts as a change that needs a restart"
 
 echo "== a plain update while the board step of an earlier install is not done (retry 1): the full step =="
 start 1
@@ -370,16 +380,20 @@ echo "== the restart class by files: only the file rule finds it (a boot-path li
 start_font
 echo 1 > "$T/rclass.out"
 run now >/dev/null
-eq "$(order)" "RC ARM APK ARM UB BC REBOOT" "the classifier says 1: arm, apk upgrade, the board step, restart"
+eq "$(order)" "RC FETCH RC ARM APK ARM UB BC REBOOT" "the classifier says 1: arm, apk upgrade, the board step, restart"
+eq "$(cat "$T/rclass.owned.args")/$(cat "$T/fetch.args")" "--service uc-pxx-boot-ok owned libfontenc/fetch --no-logfile --timeout 20 -o $T/state/fetch libfontenc=1.1.10-r0" "owned first, then apk fetch NAME=VERSION with the timeout"
 eq "$(cat "$T/rclass.args")" "--service uc-pxx-boot-ok decide $T/state/fetch libfontenc=1.1.10-r0" "the classifier gets the board's service, the folder and NAME=VERSION"
 grep -q 'restart class by files: decision 1' "$T/log" && ok "the log names the decision" || bad "no log line of the file decision"
 echo "== the restart class by files: a failed fetch counts as the restart class =="
 start_font
-echo 1 > "$T/fetch.rc"; printf 'fetch\n' > /dev/null
-sed -i 's/"fetch -o")/"fetch --no-logfile")/' "$T/bin/apk"
+echo 1 > "$T/fetch.rc"
 run now >/dev/null
-eq "$(order)" "FETCH ARM APK ARM UB BC REBOOT" "apk fetch fails: no classifier, arm, the board step, restart"
-sed -i 's/"fetch --no-logfile")/"fetch -o")/' "$T/bin/apk"
+eq "$(order)" "RC FETCH ARM APK ARM UB BC REBOOT" "apk fetch fails: no decide, arm, the board step, restart"
+echo "== the restart class by files: the installed files decide (owned), no fetch =="
+start_font
+echo 1 > "$T/rclass.owned"
+run now >/dev/null
+eq "$(order)" "RC ARM APK ARM UB BC REBOOT" "owned says 1: no fetch, arm, the board step, restart"
 echo "== the restart class by files is off (TSX_RESTART_BY_FILES=off): the name rule alone =="
 start_font
 TSX_RESTART_BY_FILES=off run now >/dev/null
