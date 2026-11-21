@@ -298,7 +298,10 @@ runs `uc-pxx-arm-slot` before `apk upgrade` changes the system, and the second
 runs `uc-pxx-post-update` after `apk upgrade` and before the restart, so a new
 kernel goes into `boot_a` ([boot-control.md](boot-control.md) "Kernel
 updates"). An install with no restart arms nothing and runs no board step
-([boot-control.md](boot-control.md) "The update rule"). `TSX_POST_UPDATE_STEP`,
+([boot-control.md](boot-control.md) "The update rule"). `TSX_RESTART_BY_FILES=on`
+and `TSX_BOOT_PATH_SERVICES=uc-pxx-boot-ok` turn on the restart class by files of
+`tsx-autoupdate`, and `tsx_board_install_check` (the slot-A check) runs before it
+fetches anything. `TSX_POST_UPDATE_STEP`,
 `tsx_board_post_update_meaning` and `tsx_board_update_status` give the text
 of Home Assistant and of `tsx-autoupdate status`.
 

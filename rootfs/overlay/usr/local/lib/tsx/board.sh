@@ -53,6 +53,16 @@
 #                          sensor settings change
 #   TSX_POST_UPDATE_STEP   the name of the step of tsx_board_post_update, for
 #                          the text of Home Assistant
+#   TSX_RESTART_BY_FILES   on | off: tsx-autoupdate also decides the restart
+#                          class of an update by the files of the pending
+#                          packages against the boot path of the running
+#                          system (tsx-restart-class of tsx-linux-common; an
+#                          older tsx-autoupdate ignores it). on here (owner
+#                          2026-11-20: "Dynamic, by files")
+#   TSX_BOOT_PATH_SERVICES services of the default runlevel that the boot path
+#                          of tsx-restart-class also counts (the sysinit and
+#                          boot runlevels count always): uc-pxx-boot-ok, the
+#                          service that marks the slot
 #
 # Functions (print the value, print nothing when the board has none)
 #   tsx_board_model        the model: UC-P10 or UC-P8
@@ -96,6 +106,10 @@
 #                          follows the install: the shell variable
 #                          TSX_UPDATE_RESTART is 0 and not exported (a value
 #                          from the environment, or none, counts as a restart)
+#   tsx_board_install_check  the read-only check of tsx-autoupdate before an
+#                          install (before the fetch of the restart class by
+#                          files): tsx_board_slot_a_check. A boot of slot B
+#                          fetches and installs nothing
 #   tsx_board_slot_a_check the slot-A guard of uc-pxx-arm-slot, read only:
 #                          status 0 when U-Boot started slot A (or a RAM boot,
 #                          no u-boot,bootargs) and the root file system is
@@ -146,6 +160,9 @@ TSX_BROWSER_GL_FLAGS=${TSX_BROWSER_GL_FLAGS-}
 TSX_VOLUME_CMD=${TSX_VOLUME_CMD:-uc-pxx-audio volume}
 TSX_VOLUME_FIXED_CMD=${TSX_VOLUME_FIXED_CMD-uc-pxx-audio fixed}
 TSX_RESCUE_BACKLIGHT=${TSX_RESCUE_BACKLIGHT:-50}
+# The restart class by files (docs/boot-control.md "The update rule").
+TSX_RESTART_BY_FILES=${TSX_RESTART_BY_FILES:-on}
+TSX_BOOT_PATH_SERVICES=${TSX_BOOT_PATH_SERVICES:-uc-pxx-boot-ok}
 
 # tsx_board_load: the board keeps no key/value store. Nothing to read.
 tsx_board_load() { return 0; }
@@ -249,6 +266,10 @@ tsx_board_no_restart() {
 	case $(export -p 2>/dev/null) in ''|*TSX_UPDATE_RESTART=*) return 1;; esac
 	return 0
 }
+
+# The read-only check of tsx-autoupdate before an install, before it fetches
+# anything (the restart class by files): the slot-A guard.
+tsx_board_install_check() { tsx_board_slot_a_check; }
 
 # The board hook of tsx-autoupdate before apk upgrade. When a restart follows
 # the install (see tsx_board_no_restart), its status is the status of

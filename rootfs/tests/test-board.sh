@@ -24,7 +24,7 @@ for kv in TSX_FAMILY=uc-pxx TSX_PKG_PREFIX=uc-pxx TSX_APK_CATEGORY=uc-pxx TSX_HA
 	TSX_DISPLAY_DRM=rockchip-drm TSX_RENDER_DRM=panfrost TSX_DISPLAY_ENV= TSX_BT_CHIP=none \
 	TSX_BT_MAC_SETTABLE=no TSX_BT_PROXY_DEFAULT=on TSX_BT_ACTIVE_DEFAULT=on TSX_MAC_SOURCE=cfg TSX_SERIAL_CONSOLE=ttyS2 \
 	'TSX_VOLUME_CMD=uc-pxx-audio volume' 'TSX_VOLUME_FIXED_CMD=uc-pxx-audio fixed' \
-	'TSX_CONFIG_RELOAD=uc-pxx-als uc-pxx-presence'; do
+	'TSX_CONFIG_RELOAD=uc-pxx-als uc-pxx-presence' TSX_RESTART_BY_FILES=on TSX_BOOT_PATH_SERVICES=uc-pxx-boot-ok; do
 	k=${kv%%=*}; v=${kv#*=}
 	SH_CODE="printf '%s' \"\$$k\""; eq "$(sh_run)" "$v" "$k"
 done

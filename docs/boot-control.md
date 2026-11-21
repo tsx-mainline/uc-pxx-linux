@@ -192,9 +192,29 @@ that needs a restart and that the check did not list, the arm comes after
 **Arm only for a restart (owner 2026-11-20).** `tsx-autoupdate` decides
 before the install if a restart follows: when a pending package is the
 kernel (`linux*`, `uc-pxx-kernel*`), musl, openrc or busybox, a `tsx-*`
-package (except `tsx-keys` and `tsx-ledbar-fw`) or a `uc-pxx-*` package, or
-when the board step of an earlier install is not done (`tsx-*-kernel*`, the
-kernel of another family, does not count). It gives the board
+package (except `tsx-keys` and `tsx-ledbar-fw`) or a `uc-pxx-*` package (the
+name rule, a floor; `tsx-*-kernel*`, the kernel of another family, does not
+count), when a pending package touches the boot path (**the restart class by
+files**, `TSX_RESTART_BY_FILES=on` in `board.sh`, owner 2026-11-20: "Dynamic,
+by files"), or when the board step of an earlier install is not done.
+
+The restart class by files (tsx-linux-common `docs/autoupdate.md`, "The
+restart class by files"): when the name rule gives no restart, the install
+first fetches the pending packages and runs `tsx-restart-class`. It compares
+their file lists and install scripts with the boot path of the running
+system: init and inittab, OpenRC, the services of the `sysinit` and `boot`
+runlevels and `uc-pxx-boot-ok` (`TSX_BOOT_PATH_SERVICES`, the service that
+marks the slot) with their programs, the shared libraries of all of them
+(transitively), the modules, the firmware, `/boot` and fstab. A package whose
+installed version owns such a file, whose new files are on that path, that
+declares itself, or whose install script names the boot setup is of the
+restart class; any doubt (a failed fetch, an unreadable package, an error)
+gives the restart class too. On the RC-10d base, 69 of the 144 installed
+packages own a part of the boot path (for example zlib, OpenSSL, eudev,
+util-linux, e2fsprogs, kmod, lvm2, python3); libfontenc and chromium do not.
+
+Before anything is fetched, `tsx_board_install_check` (the read-only slot-A
+check below) runs: a boot of slot B fetches and installs nothing. It gives the board
 hooks this decision in the shell variable `TSX_UPDATE_RESTART` (`1` or `0`,
 never exported; tsx-linux-common `docs/autoupdate.md`, "The restart
 decision"). The hooks of `board.sh` act on it:
@@ -239,8 +259,11 @@ changed `system_a`: a restart in that window boots slot A with no fallback.
 The window ends at the arm. When `uc-pxx-post-update` stops before its arm (41,
 1N, or 1 after an arm refusal: `retry 1`), the window lasts until a later good
 step. A hold blocks the Restart button (`/run/tsx/restart-block`); `retry 1`
-does not. So after a `retry 1` of the safety net, do not restart by hand
-before `tsx-autoupdate post-update` returned 0.
+also blocks it now (`hold retry 1`, and `hold owed` after a power loss in an
+install; owner 2026-11-20: "Block it"), so the Restart button of Home
+Assistant and of the panel restarts nothing until the step is done. Only
+`tsx-panelctl reboot --force` on the console (a person) or a power loss
+restarts then.
 
 The decision is never 0 for the post hook when the pre hook had 1. A new try
 of the board step (`retry 1`, `owed`) and `tsx-autoupdate post-update` by
