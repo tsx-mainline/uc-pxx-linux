@@ -2,9 +2,10 @@
 # Build the kernel of the UC-P10 and UC-P8 on a plain x86 Linux host, with the aarch64
 # cross compiler. It needs no docker and no hardware.
 #
-#   ci/build-kernel.sh --flavor lts --initramfs FILE [--src DIR] [--out DIR] [--jobs N]
+#   ci/build-kernel.sh --flavor lts|stable --initramfs FILE [--src DIR] [--out DIR] [--jobs N]
 #
-# The script reads the pinned revision from kernel/KERNEL_REV.<flavor>. It
+# The script reads the pinned revision from kernel/KERNEL_REV.<flavor>
+# (lts: branch uc-pxx-lts on v6.18.y, stable: branch uc-pxx-stable on v7.3.y). It
 # gets that revision from KERNEL_REPO (default
 # https://github.com/tsx-mainline/linux) when --src has no checkout of it.
 # It builds in <src>/../build-<flavor> and writes these files to --out
@@ -54,7 +55,7 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-case $FLAVOR in lts) ;; *) usage;; esac
+case $FLAVOR in lts|stable) ;; *) usage;; esac
 [ -n "$INITRAMFS" ] || { echo "build-kernel: --initramfs FILE is required" >&2; usage; }
 [ -f "$INITRAMFS" ] || { echo "build-kernel: no initramfs $INITRAMFS" >&2; exit 1; }
 REPO_URL=${KERNEL_REPO:-https://github.com/tsx-mainline/linux}

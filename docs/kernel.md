@@ -6,16 +6,28 @@ the boot image.
 
 ## Branch and pin
 
-| Flavor | Branch | Base tag |
-|---|---|---|
-| LTS (default) | `uc-pxx-lts` | `v6.18.54` |
+| Flavor | Branch | Base tag | Pin | Package |
+|---|---|---|---|---|
+| LTS (default) | `uc-pxx-lts` | `v6.18.54` | `kernel/KERNEL_REV.lts` | `uc-pxx-kernel-lts` |
+| stable | `uc-pxx-stable` | `v7.3.5` | `kernel/KERNEL_REV.stable` | `uc-pxx-kernel-stable` |
 
-`kernel/KERNEL_REV.lts` pins one revision of the branch: the 40 digit commit
-`d02e92631f2810a4a43fb6f09824afb9b0044ee2`. `ci/build-kernel.sh` fetches that
+Each pin file holds one revision of its branch as a 40 digit commit: LTS
+`d02e92631f2810a4a43fb6f09824afb9b0044ee2`, stable
+`1217d359257bd2ec33b11e195f5425552381b34c`. `ci/build-kernel.sh` fetches that
 commit and stops if the checkout differs from it.
 
-A stable flavor (`uc-pxx-stable`, v7.2) comes later. Develop on stable first
-and carry the change to LTS, as the sister projects do.
+Develop on stable first and carry the change to LTS, as the sister projects
+do. Both branches are a stack of carried commits on a clean stable tag. The
+stable branch holds the commits of the LTS branch ported to v7.3.5, and five
+candidate fixes that the LTS pin does not have yet (the IOMMUs of the VOPs,
+the TAS5825M amplifier control, one Bluetooth event). Two commits are
+adapted: the UC-P10 panel driver to the panel orientation call of 7.3, and
+the ILI9881C panel of the UC-P8 to the 7.2 driver. One commit (a fb-helper
+fix) is dropped because v7.3.5 has it.
+
+The installer and its images use only LTS. A unit runs LTS unless its owner
+selects the stable flavor ([boot-control.md](boot-control.md) "Kernel
+flavors").
 
 ## What the branch holds
 
@@ -55,8 +67,8 @@ from the unit. See [rootfs.md](rootfs.md).
 Build on a build host and never on the workstation.
 
 1. Make the initramfs as an uncompressed cpio archive (newc format).
-2. Run `ci/build-kernel.sh --flavor lts --initramfs FILE`. The option is
-   required. The script copies `FILE` into the build folder, sets
+2. Run `ci/build-kernel.sh --flavor lts|stable --initramfs FILE`. Both
+   options are required. The script copies `FILE` into the build folder, sets
    `CONFIG_INITRAMFS_SOURCE` to the relative name of the copy and sets
    `CONFIG_INITRAMFS_COMPRESSION_XZ=y`. The kernel compresses the archive.
    The Image holds its config (`CONFIG_IKCONFIG`), so the relative name keeps
@@ -95,5 +107,4 @@ the `-dirty` suffix are in the Image. Check a rebuilt image by these points:
 
 ## TODO
 
-- Add the stable flavor.
 - Add the UC-P8 device tree and panel driver.

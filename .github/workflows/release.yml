@@ -15,7 +15,7 @@ on:
 # runner, with no privileged container.
 #
 # Job graph:
-#   kernel (lts) -> rootfs -> publish
+#   kernel (lts, stable) -> rootfs -> publish
 #
 # The release job needs one secret, TSX_AUTHORIZED_KEYS: the public ssh keys
 # for root. The image allows key login only, so a release without a key
@@ -23,16 +23,18 @@ on:
 #
 # The boot image (kernel/mkimage.sh) is not part of the release. A boot image
 # for boot_a needs the Rockchip resource for U-Boot, a file that derives from
-# vendor files. The kernel package uc-pxx-kernel-lts of tsx-aports holds the
-# image without the resource. uc-pxx-update-boot on the unit adds the resource
-# of the unit before it writes boot_a (docs/boot-control.md).
+# vendor files. The kernel packages uc-pxx-kernel-lts and uc-pxx-kernel-stable
+# of tsx-aports hold the image without the resource. uc-pxx-update-boot on the
+# unit adds the resource of the unit before it writes boot_a
+# (docs/boot-control.md). The rootfs installs only the LTS kernel; the
+# release has one kernel bundle for each flavor.
 jobs:
   kernel:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        flavor: [lts]
+        flavor: [lts, stable]
     steps:
       - uses: actions/checkout@v4
 
@@ -157,21 +159,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: kernel-lts
-          path: release/kernel
+          path: release/kernel-lts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-stable
+          path: release/kernel-stable
 
       - uses: actions/download-artifact@v4
         with:
           name: rootfs
           path: release/rootfs
 
-      # One archive for the kernel files. The rootfs image can be up to 1.7 GiB
+      # One archive for the kernel files of each flavor. The rootfs image can be up to 1.7 GiB
       # before compression, so it stays a separate asset (the limit of a
       # release asset is 2 GiB).
       - name: pack the assets
         run: |
           set -eu
           mkdir -p release/out
-          tar -C release/kernel --zstd -cf release/out/uc-pxx-kernel-lts-bundle.tar.zst .
+          for fl in lts stable; do
+            tar -C release/kernel-$fl --zstd -cf release/out/uc-pxx-kernel-$fl-bundle.tar.zst .
+          done
           zstd -T0 -12 -q -o release/out/uc-pxx-rootfs.ext4.zst release/rootfs/rootfs.ext4
           cp release/rootfs/rootfs.sha256 release/rootfs/rootfs.manifest release/out/
           for f in release/out/*.zst; do

@@ -613,7 +613,10 @@ STEP2_INST_PATH=usr/libexec/uc-pxx-step2/uc-pxx-bootctl-inst
 # mainline-rc-10c: 56066141... (5374076 bytes) of uc-pxx-installer mainline-rc-10c-int ca67d02
 # (ci/build-step2.sh; its clone gate holds the three 0.2.0-rc10c profiles of the RC-10c stage-1 refs
 # (uc-pxx-linux 979c4b0) and the pin of uc-pxx-provision 8b22b4e0...). It replaces 86d305ec... of RC-10b above.
-STEP2_BIN_SHA256=5606614169004eb13a99551c75d07893dd6479ad61bbdcf917a21ae77b7e5aa1
+# mainline-rc-10d: 8c719812... (5374076 bytes) of uc-pxx-installer mainline-rc-10d 727ce3c
+# (ci/build-step2.sh; its clone gate holds the three 0.2.0-rc10d profiles of the RC-10d stage-1 refs
+# and the pin of uc-pxx-provision 66495eb3...). It replaces 56066141... of RC-10c above.
+STEP2_BIN_SHA256=8c719812cb3137b39781b2b8fa0bc7a86cf5d762d9403822e4d7da1e591bf93c
 STEP2_BIN_PATH=usr/libexec/uc-pxx-step2/uc-pxx-step2
 STEP2_DATA_SHA256=9162c65df08ac5577e38a2fe124d8cb1434b9b2bcfe787d6fba76055b8006791
 STEP2_DATA_PATH=usr/sbin/uc-pxx-data-migrate
@@ -716,7 +719,9 @@ PROV_FILES="etc/conf.d/uc-pxx-provision etc/init.d/uc-pxx-provision etc/runlevel
 # mainline-rc-10c: 8b22b4e0... (6946940 bytes) of uc-pxx-installer mainline-rc-10c-int 1b3ddf6
 # (ci/build-provision.sh; the rc-service bounds of the health gate; the gate profiles of the RC-10c
 # stage-1 refs). It replaces 6dfc8268... of RC-10b above.
-PROV_PIN_SHA256=8b22b4e08d43b9aec3245dc943dd2f54f5062026330b10190abfff8236891d3f
+# mainline-rc-10d: 66495eb3... (6946940 bytes) of uc-pxx-installer mainline-rc-10d 2404651
+# (ci/build-provision.sh; the gate profiles of the RC-10d stage-1 refs). It replaces 8b22b4e0... of RC-10c above.
+PROV_PIN_SHA256=66495eb32b7179350dc2d46dbffd179cc5a3c764961433f02ca1f4cb1b3648b1
 PROV_SHA256=
 if [ -n "${UC_PXX_PROVISION_BIN:-}" ]; then
 	PROV_SHA256=${UC_PXX_PROVISION_SHA256:-}
