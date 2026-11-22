@@ -91,6 +91,7 @@ real1 58; eq "$(st raw)|$(st report)|$(st counts)|$(st scale)" "116.00|116.0|58|
 real1 58 'ALS_SCALE="1"'; eq "$(st raw)|$(st scale)" "29.00|1.00" "ALS_SCALE of panel.conf wins over the 4 of the board file"
 real1 58 'ALS_SCALE="4"'; eq "$(st raw)|$(st scale)" "116.00|4.00" "unit 2: ALS_SCALE 4 set by hand gives the same"
 real1 58; grep -q 'ALS_CURVE 10 points' "$T/out" && ok "the log says: ALS_CURVE of 10 points" || bad "log: $(cat "$T/out")"
+eq "$(sed -n 's/^AUTO_BRIGHTEN_S=//p; s/^AUTO_DARKEN_S=//p' "$T/default.conf" | tr '\n' ' ')" "4 8 " "the stock debounce: brighter after 4 s, darker after 8 s"
 # The stock points (Android lux, = 2 x counts with scale 4): the curve goes through them in both modes.
 want="0:16 4:48 12:48 14:77 21:106 28:133 37:164 123:194 181:225 350:255 758:255 8190:255"
 got=
@@ -130,6 +131,23 @@ elif [ -n "${LIB:-}" ]; then
 	fi
 else
 	real1 1; eq "$(st raw)|$(lvl)" "2.00|36" "plain mode: a line in log lux between the stock points (2 lux = 36)"
+fi
+
+if [ -n "${LIB:-}" ]; then
+echo "== the stock debounce of the board file: 4 s before a brighter light counts =="
+setup 1; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"
+env -i PATH="$PATH" PYTHONDONTWRITEBYTECODE=1 TSX_RUN_DIR="$T/run" TSX_SENSORS_CONF="$T/sensors.conf" TSX_KIOSK_CONF="$T/kiosk.conf" \
+	TSX_PANEL_BOARD_CONF="$T/board.conf" TSX_IIO_DIR="$T/sys" TSX_BACKLIGHT_DIR="$T/bl/backlight" \
+	TSX_LIB_DIR="$LIB" TSX_LEARN_FILE="$T/learn.json" TSX_IDLED_STATE="$T/idled" \
+	UC_PXX_ALS_TICK=0.05 python3 -I "$ALS" > "$T/bg.out" 2>&1 &
+BG=$!
+sleep 1.5; first=$(lvl)
+echo 175 > "$T/sys/iio:device0/in_illuminance_raw"
+sleep 2.5; mid=$(lvl)
+sleep 3; last=$(lvl)
+kill -TERM $BG; wait $BG 2>/dev/null; BG=
+[ -n "$first" ] && [ "$first" -lt 60 ] && ok "2 lux: level $first" || bad "2 lux: level '$first'"
+eq "$mid|$last" "$first|255" "then 350 lux: still $first after 2.5 s, 255 after 5.5 s"
 fi
 
 if [ -n "$NEW" ]; then
