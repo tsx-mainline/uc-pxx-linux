@@ -68,7 +68,21 @@ case "\$1 \${2:-}" in
 	[ -f "$T/info.next" ] && mv "$T/info.next" "$T/info.txt"
 	exit "\$(cat "$T/apk.rc" 2>/dev/null || echo 0)";;
 "info -v") cat "$T/info.txt" 2>/dev/null; exit 0;;
-"fetch --no-logfile") echo FETCH >> "$T/order"; echo "\$*" > "$T/fetch.args"; exit "\$(cat "$T/fetch.rc" 2>/dev/null || echo 0)";;
+"fetch --no-logfile") echo FETCH >> "$T/order"; echo "\$*" > "$T/fetch.args"
+	rc=\$(cat "$T/fetch.rc" 2>/dev/null || echo 0); [ "\$rc" = 0 ] || exit "\$rc"
+	# what apk fetch leaves in the -o folder: NAME-VERSION.apk (for a bare NAME, as tsx-autoupdate c89565fe
+	# fetches, the new version of the simulate list)
+	o= nx=
+	for a in "\$@"; do
+		if [ "\$nx" = o ]; then o=\$a; nx=; continue; fi
+		case \$a in
+		-o) nx=o;;
+		-*|fetch|[0-9]*) ;;
+		*=*) : > "\$o/\${a%%=*}-\${a#*=}.apk";;
+		*) v=\$(sed -n "s/^([0-9]*\/[0-9]*) Upgrading \$a ([^ ]* -> \([^)]*\))\$/\1/p" "$T/sim.txt"); [ -n "\$v" ] && : > "\$o/\$a-\$v.apk";;
+		esac
+	done
+	exit 0;;
 esac
 exit 0
 EOF
@@ -399,7 +413,9 @@ start_font
 echo 1 > "$T/rclass.out"
 run now >/dev/null
 eq "$(order)" "RC FETCH RC ARM APK FL ARM UB BC REBOOT" "the classifier says 1: arm, apk upgrade, the board step, restart"
-eq "$(cat "$T/rclass.owned.args")/$(cat "$T/fetch.args")" "--service uc-pxx-boot-ok owned libfontenc/fetch --no-logfile --timeout 20 -o $T/state/fetch libfontenc=1.1.10-r0" "owned first, then apk fetch NAME=VERSION with the timeout"
+# tsx-autoupdate c89565fe (fetched_exactly) fetches by the bare name, 5e8f7a36 by NAME=VERSION
+FW=libfontenc=1.1.10-r0; grep -q '^fetched_exactly()' "$BIN" && FW=libfontenc
+eq "$(cat "$T/rclass.owned.args")/$(cat "$T/fetch.args")" "--service uc-pxx-boot-ok owned libfontenc/fetch --no-logfile --timeout 20 -o $T/state/fetch $FW" "owned first, then apk fetch ($FW) with the timeout"
 eq "$(cat "$T/rclass.args")" "--service uc-pxx-boot-ok decide $T/state/fetch libfontenc=1.1.10-r0" "the classifier gets the board's service, the folder and NAME=VERSION"
 grep -q 'restart class by files: decision 1' "$T/log" && ok "the log names the decision" || bad "no log line of the file decision"
 echo "== the restart class by files: a failed fetch counts as the restart class =="
