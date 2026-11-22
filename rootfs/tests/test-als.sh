@@ -2,7 +2,11 @@
 # Host test for uc-pxx-als and tsx-als. It uses a made-up IIO device, backlight
 # and /run/tsx. It checks:
 #   - counts to lux (counts x in_illuminance_scale x ALS_SCALE), with the
-#     three readings of the tested unit: room 58, covered 1, flashlight 138
+#     three readings of the tested unit: room 58, covered 1, flashlight 138;
+#     the log curve of a board without ALS_CURVE
+#   - the real default.conf: ALS_SCALE 4, the stock curve of the factory
+#     Android (ALS_CURVE, the Android 9 spline), the floor 16, a user ALS_SCALE
+#   - learned points on the stock curve: the file of unit 2 (2026-11-21)
 #   - the files als.state and als-level, and AUTO_BRIGHTNESS off
 #   - the backlight range from the board file and from the device
 #   - a missing sensor, a bad reading, a reload with SIGHUP
@@ -42,7 +46,7 @@ setup() {   # the made-up backlight has the 4 steps of the old device tree unles
 	echo "${1-58}" > "$T/sys/iio:device0/in_illuminance_raw"
 	[ "${2-0.5}" = none ] || echo "${2-0.5}" > "$T/sys/iio:device0/in_illuminance_scale"
 	echo 4 > "$T/bl/backlight/bl0/max_brightness"
-	: > "$T/board.conf"; : > "$T/kiosk.conf"; : > "$T/sensors.conf"
+	: > "$T/board.conf"; : > "$T/kiosk.conf"; : > "$T/sensors.conf"; rm -f "$T/learn.json"
 }
 # daemon ARGS...: run the daemon for a few passes. LIB: the folder of tsx_brightness.py
 daemon() {
@@ -55,21 +59,98 @@ st() { sed -n "s/^$1 //p" "$T/run/als.state"; }
 lvl() { cat "$T/run/als-level" 2>/dev/null; }
 # the default.conf of the board, as tsx-hw writes it
 cp "$HERE/overlay/etc/tsx/panel-board.d/default.conf" "$T/default.conf"
+# the same board without the stock curve and with scale 1: the log curve of
+# BRIGHTNESS_NIGHT to BRIGHTNESS_DAY (the UC-P10 default before 2026-11-21)
+grep -v -e '^ALS_CURVE' -e '^ALS_SCALE=' "$T/default.conf" > "$T/logcurve.conf"
 
 run_suite() {
-echo "== counts to lux: the three readings of the tested unit =="
-setup 58; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"; daemon; eq "$?" "0" "exit 0"
+echo "== counts to lux: the three readings of the tested unit (the log curve, scale 1) =="
+setup 58; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/logcurve.conf" "$T/board.conf"; daemon; eq "$?" "0" "exit 0"
 eq "$(st raw)|$(st report)|$(st counts)" "29.00|29.0|58" "room: 58 counts = 29 lux"
 eq "$(st auto)|$(st scale)" "on|1.00" "auto on while panel.conf says nothing, scale 1"
 eq "$(lvl)" "149" "room: level 149 of 40 to 240"
-setup 1; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"; daemon
+grep -q 'full at 500 lux' "$T/out" && ok "the log says: the log curve" || bad "log: $(cat "$T/out")"
+setup 1; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/logcurve.conf" "$T/board.conf"; daemon
 eq "$(st raw)|$(st counts)|$(lvl)" "0.50|1|53" "covered: 1 count = 0.5 lux, near the night level"
-setup 138; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"; daemon
+setup 138; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/logcurve.conf" "$T/board.conf"; daemon
 eq "$(st raw)|$(st counts)|$(lvl)" "69.00|138|177" "flashlight: 138 counts = 69 lux"
-setup 4095; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"; daemon
+setup 4095; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/logcurve.conf" "$T/board.conf"; daemon
 eq "$(st raw)|$(lvl)" "2047.50|240" "full scale: 4095 counts = 2047.5 lux, BRIGHTNESS_DAY"
-setup 0; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"; daemon
+setup 0; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/logcurve.conf" "$T/board.conf"; daemon
 eq "$(st raw)|$(lvl)" "0.00|40" "dark: 0 lux, BRIGHTNESS_NIGHT (never 0)"
+setup 58; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/logcurve.conf" "$T/board.conf"; echo 'ALS_CURVE="nothing here"' >> "$T/board.conf"; daemon
+eq "$(lvl)" "149" "an ALS_CURVE with no pair: the log curve"
+
+echo "== the real default.conf: ALS_SCALE 4 and the stock curve of the factory Android =="
+real1() {   # COUNTS [SENSORS]: the real board file, a 255 backlight, a few passes
+	setup "$1"; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"
+	[ -z "${2:-}" ] || printf '%s\n' "$2" > "$T/sensors.conf"
+	daemon
+}
+real1 58; eq "$(st raw)|$(st report)|$(st counts)|$(st scale)" "116.00|116.0|58|4.00" "room: 58 counts = 116 stock lux (scale 4 of the board file)"
+real1 58 'ALS_SCALE="1"'; eq "$(st raw)|$(st scale)" "29.00|1.00" "ALS_SCALE of panel.conf wins over the 4 of the board file"
+real1 58 'ALS_SCALE="4"'; eq "$(st raw)|$(st scale)" "116.00|4.00" "unit 2: ALS_SCALE 4 set by hand gives the same"
+real1 58; grep -q 'ALS_CURVE 10 points' "$T/out" && ok "the log says: ALS_CURVE of 10 points" || bad "log: $(cat "$T/out")"
+# The stock points (Android lux, = 2 x counts with scale 4): the curve goes through them in both modes.
+want="0:16 4:48 12:48 14:77 21:106 28:133 37:164 123:194 181:225 350:255 758:255 8190:255"
+got=
+for p in $want; do
+	lux=${p%%:*}
+	real1 "$(awk -v l="$lux" 'BEGIN { printf "%g", l / 2 }')"
+	got="$got${got:+ }$lux:$(lvl)"
+done
+eq "$got" "$want" "the stock points: level 10 at 0 lux is the floor 16, then 48 ... 255, flat above 350 lux"
+# NEW: the tsx_brightness.py of the test has the spline and the learning of 2026-11-21
+NEW=; [ -n "${LIB:-}" ] && grep -q '^class AndroidSpline' "$LIB/tsx_brightness.py" && NEW=1
+if [ -n "${LIB:-}" ] && [ -z "$NEW" ]; then
+	real1 1; eq "$(lvl)" "38" "a tsx_brightness.py without the spline: a line in log lux (2 lux = 38)"
+	grep -q 'no spline in this tsx_brightness.py' "$T/out" && ok "a tsx_brightness.py without the spline: the log says so" || bad "log: $(cat "$T/out")"
+	echo "  SKIPPED: the spline and the learned points (the tsx_brightness.py of $LIB is older)"
+elif [ -n "${LIB:-}" ]; then
+	real1 1; eq "$(st raw)|$(lvl)" "2.00|34" "covered: 1 count = 2 lux, the Android 9 spline gives 34"
+	grep -q ', spline)' "$T/out" && ok "the log says: spline" || bad "log: $(cat "$T/out")"
+	real1 15; eq "$(lvl)" "141" "30 lux: the spline gives 141"
+	real1 60; eq "$(lvl)" "193" "120 lux: the spline gives 193"
+	real1 1; sed -i 's/^ALS_CURVE_SPLINE=on/ALS_CURVE_SPLINE=off/' "$T/board.conf"; daemon
+	eq "$(lvl)" "36" "ALS_CURVE_SPLINE=off: a line in log lux (2 lux = 36)"
+	# The tsx_brightness.py before the spline (tsx-linux-common 5ae8ce0, the same file as
+	# tsx-base 0.3.13_pre20261113 on unit 2): its Curve takes no spline argument. It puts the
+	# floor on the points first (0:10 becomes 0:16), so 2 lux gives 38 there.
+	COMMON_GIT=$(cd "$LIB/../../../.." 2>/dev/null && pwd)
+	if git -C "$COMMON_GIT" cat-file -e 5ae8ce0:base/usr/local/lib/tsx/tsx_brightness.py 2>/dev/null; then
+		mkdir -p "$T/oldlib"
+		git -C "$COMMON_GIT" show 5ae8ce0:base/usr/local/lib/tsx/tsx_brightness.py > "$T/oldlib/tsx_brightness.py"
+		git -C "$COMMON_GIT" show 5ae8ce0:base/usr/local/lib/tsx/tsx_conf.py > "$T/oldlib/tsx_conf.py"
+		real1 1; LIB=$T/oldlib daemon
+		eq "$(lvl)" "38" "the tsx_brightness.py before the spline: a line in log lux (2 lux = 38)"
+		grep -q 'no spline in this tsx_brightness.py' "$T/out" && ok "the tsx_brightness.py before the spline: the log says so" || bad "log: $(cat "$T/out")"
+		real1 61.5; LIB=$T/oldlib daemon; eq "$(lvl)" "194" "the tsx_brightness.py before the spline: the stock points stay (123 lux = 194)"
+	else
+		echo "  SKIPPED: no git history (5ae8ce0) in $COMMON_GIT for the tsx_brightness.py before the spline"
+	fi
+else
+	real1 1; eq "$(st raw)|$(lvl)" "2.00|36" "plain mode: a line in log lux between the stock points (2 lux = 36)"
+fi
+
+if [ -n "$NEW" ]; then
+echo "== learned points on the stock curve: the file of unit 2 (2026-11-21) =="
+learn_one='{"version": 1, "points": [{"lux": 758.0, "frac": 0.30417, "t": 1795320896}]}'
+learn_two='{"version": 1, "points": [{"lux": 758.0, "frac": 0.30417, "t": 1795320896}, {"lux": 10.0, "frac": 0.06667, "t": 1795321494}]}'
+levels() {   # JSON: the levels at 0 2 8 30 120 350 758 lux with that file
+	got=
+	for lux in 0 2 8 30 120 350 758; do
+		real1 "$(awk -v l="$lux" 'BEGIN { printf "%g", l / 2 }')"; printf '%s\n' "$1" > "$T/learn.json"; daemon
+		got="$got${got:+ }$lux:$(lvl)"
+	done
+	echo "$got"
+}
+got=$(levels "$learn_one"); echo "  one point: $got"
+eq "$(st learned)" "1" "one learned point"
+eq "$got" "0:16 2:28 8:34 30:58 120:68 350:78 758:78" "one bright-room point (758 lux, 0.30417): 78 there, the dim end stays dim (8 lux = 34, not 78)"
+got=$(levels "$learn_two"); echo "  two points: $got"
+eq "$(st learned)" "2" "two learned points"
+eq "$got" "0:16 2:16 8:17 30:45 120:60 350:78 758:78" "unit 2 now (and 10 lux at 0.06667): both points hold, the room is between them"
+fi
 
 echo "== the scale =="
 setup 58 none; daemon
@@ -117,14 +198,14 @@ eq "$(lvl)" "255" "no backlight device value: the 255 of the backlight curve"
 setup 0; printf 'BACKLIGHT_MAX=4\nBACKLIGHT_MIN=2\nBRIGHTNESS_NIGHT=1\n' > "$T/board.conf"; daemon
 eq "$(lvl)" "2" "BACKLIGHT_MIN is the floor"
 
-echo "== the real default.conf: 256 levels, floor 16, day 240, night 40 =="
+echo "== the real default.conf: 256 levels, floor 16, the stock curve 16 to 255 =="
 real() {   # COUNTS: the real board file with a 255 backlight
 	setup "$1"; echo 255 > "$T/bl/backlight/bl0/max_brightness"; cp "$T/default.conf" "$T/board.conf"; LOOPS=${LOOPS:-30} daemon
 }
-real 4095; eq "$(lvl)" "240" "bright room: BRIGHTNESS_DAY 240"
-real 0; eq "$(lvl)" "40" "dark: BRIGHTNESS_NIGHT 40"
-real 58; l=$(lvl); [ "$l" -gt 40 ] && [ "$l" -lt 240 ] && ok "29 lux: a level between night and day ($l)" || bad "29 lux: level $l"
-real 1; l=$(lvl); [ "$l" -ge 16 ] && ok "0.5 lux: never below BACKLIGHT_MIN ($l)" || bad "0.5 lux: level $l"
+real 4095; eq "$(lvl)" "255" "bright room: the stock top 255"
+real 0; eq "$(lvl)" "16" "dark: the floor BACKLIGHT_MIN 16 (the stock 10 is below it)"
+real 58; l=$(lvl); [ "$l" -gt 16 ] && [ "$l" -lt 255 ] && ok "116 lux: a level between the ends ($l)" || bad "116 lux: level $l"
+real 1; l=$(lvl); [ "$l" -ge 16 ] && ok "2 lux: never below BACKLIGHT_MIN ($l)" || bad "2 lux: level $l"
 
 echo "== the sensor is missing or gives no number =="
 setup 58; rm -rf "$T/sys/iio:device0"; daemon; eq "$?" "0" "no device: exit 0"
@@ -147,7 +228,7 @@ env -i PATH="$PATH" PYTHONDONTWRITEBYTECODE=1 TSX_RUN_DIR="$T/run" TSX_SENSORS_C
 	UC_PXX_ALS_TICK=0.05 python3 -I "$ALS" > "$T/bg.out" 2>&1 &
 BG=$!
 sleep 1
-eq "$(st auto)|$(st raw)" "on|29.00" "the daemon runs: auto on"
+eq "$(st auto)|$(st raw)" "on|116.00" "the daemon runs: auto on, scale 4"
 echo 'AUTO_BRIGHTNESS="off"' > "$T/sensors.conf"; echo 'ALS_SCALE="2"' >> "$T/sensors.conf"
 kill -HUP $BG; sleep 1
 eq "$(st auto)|$(st raw)" "off|58.00" "after SIGHUP: auto off, scale 2"

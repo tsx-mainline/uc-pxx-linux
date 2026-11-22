@@ -409,16 +409,32 @@ driver shows the sensor as the IIO device `jsa1212` with `in_illuminance_raw`
 (counts, 0 to about 4000) and `in_illuminance_scale` (0.5).
 
 The program turns the counts into lux: `lux = counts x in_illuminance_scale x
-ALS_SCALE`. The range is 0 to about 2000 lux in steps of 0.5 lux. The unit
-that we tested read 58 counts (29 lux) in a room, 1 count (0.5 lux) when
-covered and 138 counts (69 lux) with a flashlight.
+ALS_SCALE`. The unit that we tested read 58 counts in a room, 1 count when
+covered and 138 counts with a flashlight.
 
-`ALS_SCALE` corrects for the front window. It is 1 in `panel-board.d/default.conf`
-because nobody has measured the window. Measure a known light and set the
-factor in `panel.conf` (`ALS_SCALE`) or in `local.conf`. The curve of the
-automatic brightness has its top at `AUTO_BRIGHTNESS_LUX` (500 lux). It goes
-from `BRIGHTNESS_NIGHT` to `BRIGHTNESS_DAY` on a log scale. Both values are
-levels of the backlight, which has the levels 16 to 255.
+`ALS_SCALE` is 4 in `panel-board.d/default.conf`. Then the lux is the "lux" of
+the stock firmware: the stock Android gets the raw count of the chip at its
+range 0..1024, which is 2 x the count of mainline (range 0..2048), and
+`counts x 0.5 x 4` is the same number. It is not a lux meter value
+(`tsx-mainline/plan/uc-pxx/ALS-STOCK-CALIBRATION-2026-11-21.md`). A value in
+`panel.conf` (`ALS_SCALE`, the setup page) or in `local.conf` wins. So 58
+counts are 116 lux, 1 count is 2 lux and 138 counts are 276 lux.
+
+The start curve of the automatic brightness is `ALS_CURVE` in `default.conf`:
+the factory calibration of the stock Android 9 (`config_autoBrightnessLevels`
+and `config_autoBrightnessLcdBacklightValues` of its framework-res), as
+`lux:level` pairs, `0:10 4:48 12:48 14:77 21:106 28:133 37:164 123:194
+181:225 350:255`. The levels are those of the stock curve, because the
+backlight has the stock duty table. `ALS_CURVE_SPLINE=on` makes the level
+between two points follow the monotone cubic spline in lux of the Android 9
+mapping. The level is never below `BACKLIGHT_MIN` (16), so 0 lux gives 16, not
+the stock 10. Some levels: 2 lux 34, 8 lux 48, 30 lux 141, 120 lux 193, 350
+lux and more 255. A learned point moves this curve and keeps its shape (see
+`docs/adaptive-brightness.md` of tsx-linux-common). Without `ALS_CURVE`,
+`uc-pxx-als` uses a log curve from `BRIGHTNESS_NIGHT` (0 lux) to
+`BRIGHTNESS_DAY` (at `AUTO_BRIGHTNESS_LUX`, 500 lux). `tsx-idled` uses
+`BRIGHTNESS_DAY` and `BRIGHTNESS_NIGHT` for its schedule when the automatic
+brightness is off.
 
 The program writes the shared files of tsx-linux-common:
 
@@ -574,7 +590,8 @@ The tests run on a host and need no unit. The workflow `tests.yml` runs them.
 
 ## TODO
 
-- Tune the backlight levels and `ALS_SCALE` in `panel-board.d/default.conf` on
-  the glass.
+- Check `ALS_SCALE` 4 on a unit: `i2cget` of register 0x0B of the light
+  sensor (0x00: the scale is 4; 0x01: it is 2), see
+  ALS-STOCK-CALIBRATION-2026-11-21.md.
 - A data volume check for the first boot (`tsx-data` of common).
 - Chromium flags for panfrost (`TSX_BROWSER_GL_FLAGS`).
