@@ -114,6 +114,10 @@ elif [ -n "${LIB:-}" ]; then
 	real1 60; eq "$(lvl)" "193" "120 lux: the spline gives 193"
 	real1 1; sed -i 's/^ALS_CURVE_SPLINE=on/ALS_CURVE_SPLINE=off/' "$T/board.conf"; daemon
 	eq "$(lvl)" "36" "ALS_CURVE_SPLINE=off: a line in log lux (2 lux = 36)"
+	# a lux twice in ALS_CURVE: the spline refuses it; the daemon still runs, on a line in log lux
+	real1 1; sed -i 's/^ALS_CURVE=.*/ALS_CURVE="0:10 4:48 4:50 12:48 14:77 21:106 28:133 37:164 123:194 181:225 350:255"/' "$T/board.conf"; LOOPS=5 daemon
+	[ -s "$T/run/als-level" ] && grep -q 'no spline: ' "$T/out" && ! grep -q 'pass failed' "$T/out" \
+		&& ok "a lux twice in ALS_CURVE: no spline, the level is written, no failed pass ($(lvl))" || bad "a lux twice: $(cat "$T/out")"
 	# The tsx_brightness.py before the spline (tsx-linux-common 5ae8ce0, the same file as
 	# tsx-base 0.3.13_pre20261113 on unit 2): its Curve takes no spline argument. It puts the
 	# floor on the points first (0:10 becomes 0:16), so 2 lux gives 38 there.
@@ -131,6 +135,7 @@ elif [ -n "${LIB:-}" ]; then
 	fi
 else
 	real1 1; eq "$(st raw)|$(lvl)" "2.00|36" "plain mode: a line in log lux between the stock points (2 lux = 36)"
+	grep -q ', no tsx_brightness.py)' "$T/out" && ok "plain mode: the log says no tsx_brightness.py" || bad "log: $(cat "$T/out")"
 fi
 
 if [ -n "${LIB:-}" ]; then
@@ -154,20 +159,44 @@ if [ -n "$NEW" ]; then
 echo "== learned points on the stock curve: the file of unit 2 (2026-11-21) =="
 learn_one='{"version": 1, "points": [{"lux": 758.0, "frac": 0.30417, "t": 1795320896}]}'
 learn_two='{"version": 1, "points": [{"lux": 758.0, "frac": 0.30417, "t": 1795320896}, {"lux": 10.0, "frac": 0.06667, "t": 1795321494}]}'
-levels() {   # JSON: the levels at 0 2 8 30 120 350 758 lux with that file
+levels() {   # JSON [SENSORS]: the levels at 0 2 8 30 120 350 758 lux with that file (written before each run)
 	got=
 	for lux in 0 2 8 30 120 350 758; do
-		real1 "$(awk -v l="$lux" 'BEGIN { printf "%g", l / 2 }')"; printf '%s\n' "$1" > "$T/learn.json"; daemon
+		real1 "$(awk -v l="$lux" 'BEGIN { printf "%g", l / 2 }')" "${2:-}"; printf '%s\n' "$1" > "$T/learn.json"; daemon
 		got="$got${got:+ }$lux:$(lvl)"
 	done
 	echo "$got"
 }
-got=$(levels "$learn_one"); echo "  one point: $got"
+# Unit 2 set ALS_SCALE=4 in panel.conf before it learned (HANDOFF 21:10, points 21:14 and later), with
+# the old top 240: the file has no basis, so it is converted once: the levels 73 and 16 stay, the lux stays.
+got=$(levels "$learn_one" 'ALS_SCALE="4"'); echo "  one point (unit 2, scale 4 in panel.conf): $got"
 eq "$(st learned)" "1" "one learned point"
-eq "$got" "0:16 2:28 8:34 30:58 120:68 350:78 758:78" "one bright-room point (758 lux, 0.30417): 78 there, the dim end stays dim (8 lux = 34, not 78)"
-got=$(levels "$learn_two"); echo "  two points: $got"
+eq "$got" "0:16 2:27 8:32 30:54 120:64 350:73 758:73" "one bright-room point (758 lux, 73 of 240): 73 there, the dim end stays dim (8 lux = 32, not 73)"
+python3 - "$T/learn.json" <<'PY' && ok "the file is saved again with the basis top 255, scale 4, the lux and level kept" || bad "the converted file: $(cat "$T/learn.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["basis"] == {"top": 255.0, "scale": 4.0}, d
+p = d["points"][0]
+assert abs(p["lux"] - 758.0) < 1e-6 and abs(p["frac"] * 255 - 73.0) < 0.01, p
+PY
+cp "$T/learn.json" "$T/learn.saved"; daemon
+cmp -s "$T/learn.json" "$T/learn.saved" && ok "the next start converts nothing (the file stays)" || bad "the file changed again: $(cat "$T/learn.json")"
+got=$(levels "$learn_two" 'ALS_SCALE="4"'); echo "  two points (unit 2 now): $got"
 eq "$(st learned)" "2" "two learned points"
-eq "$got" "0:16 2:16 8:17 30:45 120:60 350:78 758:78" "unit 2 now (and 10 lux at 0.06667): both points hold, the room is between them"
+eq "$got" "0:16 2:16 8:16 30:43 120:57 350:73 758:73" "unit 2 now (and 10 lux at 16): both points hold, the room is between them"
+# A unit that learned at the old default scale 1 (no ALS_SCALE in panel.conf, like unit 4): a user set
+# 100 (of 240) at 10.5 lux of scale 1, that is 42 stock lux. The point moves to 42 lux and keeps 100.
+learn_s1='{"version": 1, "points": [{"lux": 10.5, "frac": 0.41667, "t": 1795300000}]}'
+real1 21; printf '%s\n' "$learn_s1" > "$T/learn.json"; daemon
+eq "$(lvl)" "100" "a point learned at scale 1: 100 at 42 stock lux (the same light as 10.5 lux at scale 1)"
+python3 - "$T/learn.json" <<'PY' && ok "... the file now has lux 42 and the basis scale 4" || bad "the scale-1 file: $(cat "$T/learn.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["basis"] == {"top": 255.0, "scale": 4.0}, d
+assert abs(d["points"][0]["lux"] - 42.0) < 1e-3 and abs(d["points"][0]["frac"] * 255 - 100.0) < 0.01, d
+PY
+real1 5.25; printf '%s\n' "$learn_s1" > "$T/learn.json"; daemon
+l=$(lvl); [ "$l" -lt 100 ] && ok "... and at 10.5 stock lux (the old lux) the level is below it ($l)" || bad "10.5 lux: $l"
 fi
 
 echo "== the scale =="

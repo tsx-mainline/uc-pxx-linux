@@ -430,7 +430,10 @@ between two points follow the monotone cubic spline in lux of the Android 9
 mapping. The level is never below `BACKLIGHT_MIN` (16), so 0 lux gives 16, not
 the stock 10. Some levels: 2 lux 34, 8 lux 48, 30 lux 141, 120 lux 193, 350
 lux and more 255. A learned point moves this curve and keeps its shape (see
-`docs/adaptive-brightness.md` of tsx-linux-common). Without `ALS_CURVE`,
+`docs/adaptive-brightness.md` of tsx-linux-common). A learn file from before
+the stock curve (no `basis` in it) is converted once at the start: the level
+of each point stays, and its lux goes from the `ALS_SCALE` of `panel.conf`
+(else 1, the old board value) to the scale now. Without `ALS_CURVE`,
 `uc-pxx-als` uses a log curve from `BRIGHTNESS_NIGHT` (0 lux) to
 `BRIGHTNESS_DAY` (at `AUTO_BRIGHTNESS_LUX`, 500 lux). `tsx-idled` uses
 `BRIGHTNESS_DAY` and `BRIGHTNESS_NIGHT` for its schedule when the automatic
@@ -590,8 +593,11 @@ The tests run on a host and need no unit. The workflow `tests.yml` runs them.
 
 ## TODO
 
-- Check `ALS_SCALE` 4 on a unit: `i2cget` of register 0x0B of the light
-  sensor (0x00: the scale is 4; 0x01: it is 2), see
-  ALS-STOCK-CALIBRATION-2026-11-21.md.
+- `ALS_SCALE` 4 needs register 0x0B (ALS range) of the light sensor at 0x00.
+  Checked on unit 2 (0x00, 2026-11-21). The mainline driver never writes the
+  register, and stock Android writes 0x01: check a unit installed from stock
+  before its first power cycle (`i2cget -f -y 3 0x44 0x0b`; 0x01 means 2x
+  counts). The fix is a write of the range in `jsa1212_chip_init` (a kernel
+  change, not made yet).
 - A data volume check for the first boot (`tsx-data` of common).
 - Chromium flags for panfrost (`TSX_BROWSER_GL_FLAGS`).

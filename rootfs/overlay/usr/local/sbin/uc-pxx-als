@@ -244,6 +244,7 @@ class AutoBrightness:
         self.full = math.log10(1.0 + lux_full)
         self.base = [(math.log10(1.0 + lux), lvl) for lux, lvl in base] if base else None
         self.spline = False
+        self.spline_why = ""
         self.curve = None
         if tsx_brightness:
             if self.base is None:
@@ -254,6 +255,10 @@ class AutoBrightness:
                     self.spline = spline
                 except TypeError:      # an older tsx_brightness.py: no spline, a line in log lux
                     self.curve = tsx_brightness.Curve(base, self.lmin, self.hi)
+                    self.spline_why = "no spline in this tsx_brightness.py"
+                except ValueError as err:   # the spline refuses the points (a lux twice): a line in log lux
+                    self.curve = tsx_brightness.Curve(base, self.lmin, self.hi)
+                    self.spline_why = "no spline: %s" % err
             self.resp = tsx_brightness.LightResponse(
                 AUTO_BRIGHTEN_S if brighten_s is None else brighten_s,
                 AUTO_DARKEN_S if darken_s is None else darken_s,
@@ -361,6 +366,7 @@ class Als:
         kiosk = parse_conf(self.kiosk_conf)
         kiosk.update(parse_conf(self.board_conf))      # the board layer wins
         scale = conf_float(conf, "ALS_SCALE", 0.01, 1000.0)       # panel.conf wins
+        user_scale = scale
         if scale is None:
             scale = conf_float(kiosk, "ALS_SCALE", 0.01, 1000.0)
         self.lux_scale = 1.0 if scale is None else scale
@@ -373,6 +379,10 @@ class Als:
         night = min(cap, conf_int(kiosk, "BRIGHTNESS_NIGHT", 1, 1, 1000000))
         full = conf_int(kiosk, "AUTO_BRIGHTNESS_LUX", AUTO_LUX_FULL, 10, 100000)
         lmin = conf_int(kiosk, "BACKLIGHT_MIN", max(1, int(round(MIN_SHARE * cap))), 1, cap)
+        # The basis of a learn file of uc-pxx-als up to 6ca2c6d3 (no scale in it): its "frac" is a
+        # share of the top of the log curve (BRIGHTNESS_DAY, 240), and its lux was at the ALS_SCALE
+        # of panel.conf, else at the old board value 1.
+        legacy = {"top": max(lmin, day, night), "scale": 1.0 if user_scale is None else user_scale}
         base = parse_curve(kiosk.get("ALS_CURVE"))
         spline = kiosk.get("ALS_CURVE_SPLINE", "off") == "on"
         if len(base) >= 2:                              # the board curve replaces the log curve
@@ -395,12 +405,16 @@ class Als:
         self.learner = None
         self.learn_on = False
         if tsx_brightness and self.ab.curve:
+            self.ab.curve.scale = self.lux_scale          # the basis of the learn file
             self.learner = tsx_brightness.Learner(
                 self.ab.curve, env("TSX_LEARN_FILE", "/data/tsx/brightness-learn.json"), self.run,
                 float(env("TSX_LEARN_HOLD_S", str(tsx_brightness.HOLD_S))))
             self.learn_on = kiosk.get("BRIGHTNESS_LEARN", "on") != "off"
             if self.learn_on:
-                self.learner.load()
+                if hasattr(tsx_brightness.Curve, "scale"):    # a module that saves the basis: convert old files once
+                    self.learner.load(legacy)
+                else:
+                    self.learner.load()
         self.level_out = None
         if not self.auto:
             self.drop("als-level")
@@ -409,7 +423,7 @@ class Als:
         else:
             shape = "ALS_CURVE %d points, %s" % (len(base), "spline" if self.ab.spline else "line in log lux")
             if spline and not self.ab.spline:
-                shape += ", no spline in this tsx_brightness.py"
+                shape += ", " + (self.ab.spline_why or "no tsx_brightness.py")
         log("light scale %.2f, auto brightness %s (%d..%d, %s), read every %.1f s" % (
             self.lux_scale, "on" if self.auto else "off", self.ab.lo, self.ab.hi, shape, self.period))
 
