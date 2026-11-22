@@ -10,13 +10,25 @@ N=0 F=0
 ok()  { N=$((N + 1)); echo "  ok: $*"; }
 bad() { F=$((F + 1)); echo "  FAIL: $*"; }
 
-echo "== the pin =="
-rev=$(grep -v '^#' "$HERE/kernel/KERNEL_REV.lts" | head -n 1 | tr -d ' \n')
-case $rev in
-*[!0-9a-f]*|"") bad "KERNEL_REV.lts is not 40 hex digits";;
-*) [ ${#rev} = 40 ] && ok "KERNEL_REV.lts has a 40 digit hash" || bad "KERNEL_REV.lts is not 40 hex digits";;
-esac
-case $rev in *[!0]*) ok "the pin is not the placeholder";; *) bad "the pin is all zeros";; esac
+echo "== the pins =="
+for fl in lts stable; do
+	rev=$(grep -v '^#' "$HERE/kernel/KERNEL_REV.$fl" 2>/dev/null | head -n 1 | tr -d ' \n')
+	case $rev in
+	*[!0-9a-f]*|"") bad "KERNEL_REV.$fl is not 40 hex digits";;
+	*) [ ${#rev} = 40 ] && ok "KERNEL_REV.$fl has a 40 digit hash" || bad "KERNEL_REV.$fl is not 40 hex digits";;
+	esac
+	case $rev in *[!0]*) ok "the $fl pin is not the placeholder";; *) bad "the $fl pin is all zeros";; esac
+	head -n 1 "$HERE/kernel/KERNEL_REV.$fl" | grep -q "^# tsx-mainline/linux, branch uc-pxx-$fl " && ok "KERNEL_REV.$fl names the branch uc-pxx-$fl" || bad "KERNEL_REV.$fl: no header line of the branch uc-pxx-$fl"
+	eval "rev_$fl=\$rev"
+done
+[ "$rev_lts" != "$rev_stable" ] && ok "the two flavors pin two revisions" || bad "lts and stable pin the same revision"
+
+echo "== the flavors =="
+grep -q '^case $FLAVOR in lts|stable) ;; \*) usage;; esac$' "$S" && ok "the script takes --flavor lts and stable, and nothing else" || bad "the flavor check of the script"
+mkdir -p "$T/fb"; printf '#!/bin/sh\nexit 0\n' > "$T/fb/aarch64-linux-gnu-gcc"; chmod +x "$T/fb/aarch64-linux-gnu-gcc"
+for fl in next LTS ""; do
+	out=$(PATH="$T/fb:$PATH" bash "$S" --flavor "$fl" --src "$T/src" --initramfs /dev/null 2>&1) && bad "--flavor '$fl' must fail" || ok "--flavor '$fl': refused"
+done
 
 echo "== the build input =="
 mkdir "$T/bin"
