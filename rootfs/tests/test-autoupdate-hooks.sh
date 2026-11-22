@@ -62,7 +62,20 @@ case "\$1 \${2:-}" in
 	[ -f "$T/info.next" ] && mv "$T/info.next" "$T/info.txt"
 	exit "\$(cat "$T/apk.rc" 2>/dev/null || echo 0)";;
 "info -v") cat "$T/info.txt" 2>/dev/null; exit 0;;
-"fetch --no-logfile") echo FETCH >> "$T/order"; echo "\$*" > "$T/fetch.args"; exit "\$(cat "$T/fetch.rc" 2>/dev/null || echo 0)";;
+"fetch --no-logfile") echo FETCH >> "$T/order"; echo "\$*" > "$T/fetch.args"
+	rc=\$(cat "$T/fetch.rc" 2>/dev/null || echo 0); [ "\$rc" = 0 ] || exit "\$rc"
+	# like apk-tools 3: one NAME-VERSION.apk per name (the version of the index =
+	# the pending one of sim.txt; fetch.wrongver: another version). NAME=VERSION
+	# (an older tsx-autoupdate) gives the same file.
+	shift; o=
+	while [ \$# -gt 0 ]; do case \$1 in -o) o=\$2; shift 2;; --timeout) shift 2;; --*) shift;; *) break;; esac; done
+	for a in "\$@"; do
+		n=\${a%%=*}
+		v=\$(sed -n "s/.* Upgrading \$n (.* -> \(.*\))\$/\\1/p" "$T/sim.txt" | head -n 1)
+		[ -f "$T/fetch.wrongver" ] && v=\${v}9
+		: > "\$o/\$n-\$v.apk"
+	done
+	exit 0;;
 esac
 exit 0
 EOF
@@ -145,7 +158,7 @@ start() {
 	printf '(1/1) Upgrading uc-pxx-kernel-lts (6.18.54_git20261025-r0 -> 6.18.54_git20261025-r1)\n' > "$T/sim.txt"
 	echo 0 > "$T/arm.rc"; echo 0 > "$T/apk.rc"; echo "$1" > "$T/ub.rc"; echo 0 > "$T/bc.rc"
 	printf '%s\n' "$TRYING" > "$T/ab.txt"
-	printf '%s\n' "$INFO" > "$T/info.txt"; rm -f "$T/info.next" "$T/rclass.out" "$T/rclass.args" "$T/rclass.owned" "$T/rclass.owned.args" "$T/fetch.rc" "$T/fetch.args"
+	printf '%s\n' "$INFO" > "$T/info.txt"; rm -f "$T/info.next" "$T/rclass.out" "$T/rclass.args" "$T/rclass.owned" "$T/rclass.owned.args" "$T/fetch.rc" "$T/fetch.args" "$T/fetch.wrongver"
 	slot a
 }
 # start_font: a fresh state with only libfontenc pending (no restart needed)
@@ -381,7 +394,9 @@ start_font
 echo 1 > "$T/rclass.out"
 run now >/dev/null
 eq "$(order)" "RC FETCH RC ARM APK ARM UB BC REBOOT" "the classifier says 1: arm, apk upgrade, the board step, restart"
-eq "$(cat "$T/rclass.owned.args")/$(cat "$T/fetch.args")" "--service uc-pxx-boot-ok owned libfontenc/fetch --no-logfile --timeout 20 -o $T/state/fetch libfontenc=1.1.10-r0" "owned first, then apk fetch NAME=VERSION with the timeout"
+# tsx-autoupdate with the fetch by name (apk-tools 3 refuses NAME=VERSION) fetches NAME; an older one NAME=VERSION.
+if grep -q '^fetched_exactly() {' "$BIN"; then fw=libfontenc; else fw=libfontenc=1.1.10-r0; fi
+eq "$(cat "$T/rclass.owned.args")/$(cat "$T/fetch.args")" "--service uc-pxx-boot-ok owned libfontenc/fetch --no-logfile --timeout 20 -o $T/state/fetch $fw" "owned first, then apk fetch ($fw) with the timeout"
 eq "$(cat "$T/rclass.args")" "--service uc-pxx-boot-ok decide $T/state/fetch libfontenc=1.1.10-r0" "the classifier gets the board's service, the folder and NAME=VERSION"
 grep -q 'restart class by files: decision 1' "$T/log" && ok "the log names the decision" || bad "no log line of the file decision"
 echo "== the restart class by files: a failed fetch counts as the restart class =="
@@ -389,6 +404,16 @@ start_font
 echo 1 > "$T/fetch.rc"
 run now >/dev/null
 eq "$(order)" "RC FETCH ARM APK ARM UB BC REBOOT" "apk fetch fails: no decide, arm, the board step, restart"
+if grep -q '^fetched_exactly() {' "$BIN"; then
+	echo "== the restart class by files: the index offers another version than the pending one =="
+	start_font
+	: > "$T/fetch.wrongver"
+	run now >/dev/null
+	eq "$(order)" "RC FETCH ARM APK ARM UB BC REBOOT" "the fetched file is not NAME-VERSION.apk of the pending version: no decide, the decision 1"
+	grep -q 'the fetched files are not the pending versions (no libfontenc-1.1.10-r0.apk)' "$T/log" && ok "the log names the missing file" || bad "no log line of the other version"
+else
+	echo "  SKIP (the other version case): $BIN has no fetched_exactly (a tsx-autoupdate before the fetch by name)"
+fi
 echo "== the restart class by files: the installed files decide (owned), no fetch =="
 start_font
 echo 1 > "$T/rclass.owned"
