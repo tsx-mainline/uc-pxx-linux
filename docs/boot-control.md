@@ -588,7 +588,11 @@ every pair of legal slot states and counts the valid ones.
 Two more tests use the binary. `kernel/tests/test-mkimage.sh` checks that the
 embedded device tree has the token and that the header name equals it.
 `rootfs/tests/test-mark-boot.sh` runs the hook and `uc-pxx-arm-slot` on a
-sector file. Give it a program that runs on the host:
+sector file, and `uc-pxx-post-update` with the real `uc-pxx-arm-slot` and
+the binary (only `uc-pxx-update-boot` is a stub there): a failed
+reliable-write precondition gives the step's 1 ("try again later") with the
+sector unchanged, and a failed flavor check gives 1 before the arm. Give it a
+program that runs on the host:
 
 ```
 UC_PXX_BOOTCTL_RUN="qemu-aarch64-static ./uc-pxx-bootctl-aarch64" sh rootfs/tests/test-mark-boot.sh
