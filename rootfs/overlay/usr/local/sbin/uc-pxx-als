@@ -9,9 +9,12 @@ IIO device "jsa1212". The daemon reads in_illuminance_raw (counts, 0 to about
     lux = counts x in_illuminance_scale x ALS_SCALE
 
 in_illuminance_scale is 0.5 lux for each count (the sysfs file of the driver).
-ALS_SCALE corrects for the front window. It is 1 until somebody measures the
-window. Values on the unit that was tested: a room 58 counts (29 lux), covered
-1 count (0.5 lux), a flashlight 138 counts (69 lux).
+ALS_SCALE turns that into the "lux" of the stock firmware: stock Android gets
+the raw count at the 0..1024 range of the chip, so with the mainline range
+0..2048 it is 2 x counts = counts x 0.5 x 4. The board file sets 4
+(ALS-STOCK-CALIBRATION 2026-11-21). It is not a lux meter value. Values on the
+unit that was tested: a room 58 counts, covered 1 count, a flashlight 138
+counts.
 
 The daemon writes the files that the shared software of tsx-linux-common
 reads (docs/layout.md, docs/adaptive-brightness.md):
@@ -25,8 +28,14 @@ reads (docs/layout.md, docs/adaptive-brightness.md):
                        less than 30 s old. The board file sets ALS_WATCH=1, so
                        tsx-idled applies a change at once.
 
-The level follows the light on a log curve from BRIGHTNESS_NIGHT (dark) to
-BRIGHTNESS_DAY (at AUTO_BRIGHTNESS_LUX). The light has its own times and bands
+The level follows the light on the start curve of the board: ALS_CURVE
+("lux:level" pairs, the format of the xx60 als.conf), with ALS_CURVE_SPLINE=on
+the monotone cubic spline of the Android 9 automatic brightness between the
+points (tsx_brightness.AndroidSpline; a tsx_brightness.py without it, and the
+plain mode, give a line in log lux). The UC-P10 board file sets the stock
+curve of the factory Android. Without ALS_CURVE the curve is a log line from
+BRIGHTNESS_NIGHT (dark) to BRIGHTNESS_DAY (at AUTO_BRIGHTNESS_LUX). No level
+goes below BACKLIGHT_MIN. The light has its own times and bands
 for brighter and darker (tsx_brightness.LightResponse). A manual change that
 the user holds for a few seconds becomes a point of the curve
 (tsx_brightness.Learner). The module tsx_brightness.py comes from the package
@@ -38,7 +47,8 @@ Settings: /run/tsx/sensors.conf (AUTO_BRIGHTNESS, ALS_SCALE; written by
 (the board layer wins over kiosk.conf). SIGHUP reads them again.
 AUTO_BRIGHTNESS is on while panel.conf does not set it (default on, user decision 2026-10-24). The backlight range
 (BACKLIGHT_MAX, BACKLIGHT_MIN) comes from the board file, else from
-max_brightness of the backlight device.
+max_brightness of the backlight device. ALS_SCALE of panel.conf wins over the
+value of the board file.
 
   uc-pxx-als           run the daemon
   uc-pxx-als --probe   exit 0 when the light sensor exists, else 1
@@ -190,24 +200,65 @@ class PlainResponse:
         self.held, self.live = held, None
 
 
+def parse_curve(text):
+    """The "lux:level" pairs of ALS_CURVE, ascending in lux (the parser of
+    tsx_brightness.py when it has one)."""
+    if tsx_brightness and hasattr(tsx_brightness, "parse_curve"):
+        return tsx_brightness.parse_curve(text)
+    out = []
+    for pair in (text or "").split():
+        try:
+            lux, lvl = (float(v) for v in pair.split(":"))
+        except ValueError:
+            continue
+        if lux >= 0 and lvl >= 0 and math.isfinite(lux) and math.isfinite(lvl):
+            out.append((lux, lvl))
+    return sorted(out)
+
+
+def line_in_x(pts, x):
+    """The level of (x, level) points at x: linear between them, flat outside."""
+    if x <= pts[0][0]:
+        return pts[0][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return y0 if x1 <= x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return pts[-1][1]
+
+
 class AutoBrightness:
-    """Lux to a backlight level. The level range is `lo` at 0 lux to `hi` at
-    `lux_full`, on a log curve. User points can bend the curve
+    """Lux to a backlight level. The start curve is `base` ((lux, level)
+    pairs of the board, ALS_CURVE) or else a log curve from `lo` at 0 lux to
+    `hi` at `lux_full`. User points can move the curve
     (tsx_brightness.Curve). The held light (LightResponse) follows the real
     light after the brighten time or the darken time. The level takes the
     curve value when it is more than the hysteresis away from the level.
     tsx-idled ramps the change on the glass. No level goes below `lmin`."""
 
     def __init__(self, lo, hi, lux_full=AUTO_LUX_FULL, lmin=1, brighten_s=None, darken_s=None,
-                 up_band=None, down_band=None):
+                 up_band=None, down_band=None, base=None, spline=False):
         if lo > hi:
             lo, hi = hi, lo
         self.lmin = max(1, lmin)
         self.lo, self.hi = max(self.lmin, lo), max(self.lmin, hi)
         self.full = math.log10(1.0 + lux_full)
+        self.base = [(math.log10(1.0 + lux), lvl) for lux, lvl in base] if base else None
+        self.spline = False
+        self.spline_why = ""
         self.curve = None
         if tsx_brightness:
-            self.curve = tsx_brightness.Curve(tsx_brightness.log_ramp(self.lo, self.hi, lux_full), self.lmin, self.hi)
+            if self.base is None:
+                self.curve = tsx_brightness.Curve(tsx_brightness.log_ramp(self.lo, self.hi, lux_full), self.lmin, self.hi)
+            else:
+                try:
+                    self.curve = tsx_brightness.Curve(base, self.lmin, self.hi, spline=spline)
+                    self.spline = spline
+                except TypeError:      # an older tsx_brightness.py: no spline, a line in log lux
+                    self.curve = tsx_brightness.Curve(base, self.lmin, self.hi)
+                    self.spline_why = "no spline in this tsx_brightness.py"
+                except ValueError as err:   # the spline refuses the points (a lux twice): a line in log lux
+                    self.curve = tsx_brightness.Curve(base, self.lmin, self.hi)
+                    self.spline_why = "no spline: %s" % err
             self.resp = tsx_brightness.LightResponse(
                 AUTO_BRIGHTEN_S if brighten_s is None else brighten_s,
                 AUTO_DARKEN_S if darken_s is None else darken_s,
@@ -235,6 +286,9 @@ class AutoBrightness:
         self.resp.feed(now, math.log10(1.0 + max(0.0, lux)))
 
     def target(self):
+        if self.base is not None:          # the board curve: no rounding at the ends
+            lvl = self.curve.level_at(self.smooth) if self.curve else line_in_x(self.base, self.smooth)
+            return max(self.lmin, min(self.hi, int(round(lvl))))
         frac = min(1.0, max(0.0, self.smooth / self.full))
         if frac < 0.02 or frac > 0.98:     # the ends are reachable, not approached forever
             frac = round(frac)
@@ -312,6 +366,7 @@ class Als:
         kiosk = parse_conf(self.kiosk_conf)
         kiosk.update(parse_conf(self.board_conf))      # the board layer wins
         scale = conf_float(conf, "ALS_SCALE", 0.01, 1000.0)       # panel.conf wins
+        user_scale = scale
         if scale is None:
             scale = conf_float(kiosk, "ALS_SCALE", 0.01, 1000.0)
         self.lux_scale = 1.0 if scale is None else scale
@@ -324,30 +379,53 @@ class Als:
         night = min(cap, conf_int(kiosk, "BRIGHTNESS_NIGHT", 1, 1, 1000000))
         full = conf_int(kiosk, "AUTO_BRIGHTNESS_LUX", AUTO_LUX_FULL, 10, 100000)
         lmin = conf_int(kiosk, "BACKLIGHT_MIN", max(1, int(round(MIN_SHARE * cap))), 1, cap)
+        # The basis of a learn file of uc-pxx-als up to 6ca2c6d3 (no scale in it): its "frac" is a
+        # share of the top of the log curve (BRIGHTNESS_DAY, 240), and its lux was at the ALS_SCALE
+        # of panel.conf, else at the old board value 1.
+        legacy = {"top": max(lmin, day, night), "scale": 1.0 if user_scale is None else user_scale}
+        base = parse_curve(kiosk.get("ALS_CURVE"))
+        spline = kiosk.get("ALS_CURVE_SPLINE", "off") == "on"
+        if len(base) >= 2:                              # the board curve replaces the log curve
+            night = min(cap, int(round(min(lvl for _lux, lvl in base))))
+            day = min(cap, int(round(max(lvl for _lux, lvl in base))))
+            full = base[-1][0]
+        else:
+            base = None
         keep = self.ab.smooth if self.ab else None
         self.ab = AutoBrightness(
             night, day, full, lmin,
             conf_float(kiosk, "AUTO_BRIGHTEN_S", 0.0, 120.0),
             conf_float(kiosk, "AUTO_DARKEN_S", 0.0, 600.0),
             conf_float(kiosk, "AUTO_BRIGHTEN_BAND", 0.0, 1.0),
-            conf_float(kiosk, "AUTO_DARKEN_BAND", 0.0, 1.0))
+            conf_float(kiosk, "AUTO_DARKEN_BAND", 0.0, 1.0),
+            base, spline)
         self.ab.smooth = keep
         per = conf_float(kiosk, "ALS_PERIOD_S", ALS_PERIOD_MIN, 60.0)
         self.period = ALS_PERIOD if per is None else per
         self.learner = None
         self.learn_on = False
         if tsx_brightness and self.ab.curve:
+            self.ab.curve.scale = self.lux_scale          # the basis of the learn file
             self.learner = tsx_brightness.Learner(
                 self.ab.curve, env("TSX_LEARN_FILE", "/data/tsx/brightness-learn.json"), self.run,
                 float(env("TSX_LEARN_HOLD_S", str(tsx_brightness.HOLD_S))))
             self.learn_on = kiosk.get("BRIGHTNESS_LEARN", "on") != "off"
             if self.learn_on:
-                self.learner.load()
+                if hasattr(tsx_brightness.Curve, "scale"):    # a module that saves the basis: convert old files once
+                    self.learner.load(legacy)
+                else:
+                    self.learner.load()
         self.level_out = None
         if not self.auto:
             self.drop("als-level")
-        log("light scale %.2f, auto brightness %s (%d..%d, full at %d lux), read every %.1f s" % (
-            self.lux_scale, "on" if self.auto else "off", self.ab.lo, self.ab.hi, full, self.period))
+        if base is None:
+            shape = "full at %d lux" % full
+        else:
+            shape = "ALS_CURVE %d points, %s" % (len(base), "spline" if self.ab.spline else "line in log lux")
+            if spline and not self.ab.spline:
+                shape += ", " + (self.ab.spline_why or "no tsx_brightness.py")
+        log("light scale %.2f, auto brightness %s (%d..%d, %s), read every %.1f s" % (
+            self.lux_scale, "on" if self.auto else "off", self.ab.lo, self.ab.hi, shape, self.period))
 
     # -- sensor
     def read_lux(self):
