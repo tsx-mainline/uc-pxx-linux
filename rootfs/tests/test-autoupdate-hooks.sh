@@ -411,6 +411,8 @@ if grep -q '^fetched_exactly() {' "$BIN"; then
 	run now >/dev/null
 	eq "$(order)" "RC FETCH ARM APK ARM UB BC REBOOT" "the fetched file is not NAME-VERSION.apk of the pending version: no decide, the decision 1"
 	grep -q 'the fetched files are not the pending versions (no libfontenc-1.1.10-r0.apk)' "$T/log" && ok "the log names the missing file" || bad "no log line of the other version"
+else
+	echo "  SKIP (the other version case): $BIN has no fetched_exactly (a tsx-autoupdate before the fetch by name)"
 fi
 echo "== the restart class by files: the installed files decide (owned), no fetch =="
 start_font
