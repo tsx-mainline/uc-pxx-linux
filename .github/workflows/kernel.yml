@@ -4,7 +4,8 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Builds the kernel at the revision of kernel/KERNEL_REV.lts, with defconfig and
+# Builds the kernel of each flavor at the revision of kernel/KERNEL_REV.<flavor>
+# (lts and stable), with defconfig and
 # arch/arm64/configs/uc-pxx.config. The source is the kernel fork at
 # KERNEL_REPO (ci/build-kernel.sh), so the pinned commit must exist there. The
 # build needs an initramfs. The real one needs programs that CI does not build
@@ -18,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavor: [lts]
+        flavor: [lts, stable]
     steps:
       - uses: actions/checkout@v4
 

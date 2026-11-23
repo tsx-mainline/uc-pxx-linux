@@ -10,7 +10,24 @@
  * arm-trying: re-arm slot A to "trying" {15,7,0} before flashing boot_a, so a bad new image runs down
  *   its tries and U-Boot falls back to slot B. Requires slot B successful (priority 1..14) and leaves it
  *   byte-identical.
- * Slot B's bytes are never modified by either command.
+ * Neither command modifies the bytes of the other slot (mark: the slot that is not marked; arm: slot B).
+ *
+ * The eMMC reliable-write precondition (owner 2026-11-20; RULES.md, the cardinal rule: an A/B write is a
+ * reliable write only with both FUA and the write-back cache, and the card's reliable write on). Before a
+ * write of the real eMMC, as the last check before the device is opened for writing (also for --dry-run):
+ *   /sys/block/mmcblk0/queue/fua = "1", /sys/block/mmcblk0/queue/write_cache = "write back", and in the
+ *   card's EXT_CSD (/sys/kernel/debug/<host>/<card>/ext_csd, the card named by /sys/block/mmcblk0/device;
+ *   1024 hex digits and a newline) byte 166 bit 2 (EN_REL_WR) set, byte 167 (WR_REL_SET) = 0x1f, byte 222
+ *   (REL_WR_SEC_C) = 1. The rule of uc-pxx-arm-slot 818e5d1b. The tool never mounts debugfs (OpenRC's sysfs
+ *   service mounts it at boot; the shell callers mount it when it is not).
+ *   When it does not hold (also: a value that cannot be read, three tries 100 ms apart):
+ *   - arm-trying refuses (exit 1, nothing written; A and B stay as they are, B successful).
+ *   - mark-successful refuses (exit 1, nothing written) when the other slot is a successful fallback
+ *     (priority > 0, successful): the slot stays trying, its tries run down and U-Boot starts the other slot.
+ *     When the other slot is NOT a successful fallback (both trying after a libavb reset, or the other slot
+ *     disabled), a refused mark would run this slot's tries down with no proven slot left (zero bootable
+ *     slots once the other slot's tries are gone too): then it marks as before and logs the warning.
+ *
  *
  * AvbABData = first 32 bytes of eMMC LBA 49156 (misc partition start 49152 + 4):
  *   0..3 magic "\0AB0" | 4 version_major (1) | 5 version_minor | 6..7 reserved
@@ -26,6 +43,9 @@
  * --file operates on a 512-byte sector image instead of the eMMC (testing; skips device checks;
  *   --token is then compared against the file given by --boot-file (the stand-in for the boot
  *   partition of the expected slot), default none = refuse).
+ * --sysfs-root DIR (testing, only with --file): run the reliable-write check against DIR/sys/block/mmcblk0
+ *   and DIR/sys/kernel/debug instead of /sys (without it, --file skips the check as it skips the device
+ *   checks). --boot-file and --sysfs-root without --file are refused (exit 1, nothing read or written).
  * Exit: 0 = done / nothing to do
  *       1 = refused, on-disk state unchanged
  *       2 = I/O error, but the on-disk sector was verified to be the original (unchanged or restored)
@@ -56,11 +76,18 @@
 #define SECTOR       512
 #define TOKEN_OFF    48          /* Android boot image header v0: name[16] at offset 48 */
 #define TOKEN_LEN    16
+/* the reliable-write precondition (paths below sys_root in tests) */
+#define RW_FUA       "/sys/block/mmcblk0/queue/fua"
+#define RW_WCACHE    "/sys/block/mmcblk0/queue/write_cache"
+#define RW_CARD      "/sys/block/mmcblk0/device"
+#define RW_DEBUGFS   "/sys/kernel/debug"
+#define EXT_CSD_LEN  512         /* bytes; the debugfs file has 2 hex digits each and a newline */
 
 enum { RC_OK = 0, RC_REFUSED = 1, RC_IO_UNCHANGED = 2, RC_UNKNOWN = 3 };
 
 static const char *file_path;  /* NULL = real eMMC */
 static const char *boot_file;  /* test stand-in for the boot partition of the expected slot when --file is used */
+static const char *sys_root;   /* test only, with --file: stands for "/" in the paths of the reliable-write check */
 
 static void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logmsg(const char *fmt, ...)
@@ -213,6 +240,151 @@ static const char *check_device(int need_boot)
 	return NULL;
 }
 
+/* the whole of a small file into out (NUL-terminated); its length, or -1. A file of n - 1 bytes or more
+   reads as n - 1 bytes (the callers check the exact length). */
+static ssize_t read_file(const char *path, char *out, size_t n)
+{
+	int fd = open(path, O_RDONLY);
+	size_t len = 0;
+
+	if (fd < 0)
+		return -1;
+	while (len < n - 1) {
+		ssize_t r = read(fd, out + len, n - 1 - len);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0) {
+			close(fd);
+			return -1;
+		}
+		if (r == 0)
+			break;
+		len += (size_t)r;
+	}
+	close(fd);
+	out[len] = 0;
+	return (ssize_t)len;
+}
+
+/* sys_root + path into out; 0, or -1 when it does not fit */
+static int rw_path(char *out, size_t n, const char *path)
+{
+	int r = snprintf(out, n, "%s%s", sys_root ? sys_root : "", path);
+
+	return r < 0 || (size_t)r >= n ? -1 : 0;
+}
+
+/* a sysfs value with its one trailing newline removed; 0, or -1 when it cannot be read */
+static int read_value(const char *path, char *out, size_t n)
+{
+	char p[512];
+	ssize_t len;
+
+	if (rw_path(p, sizeof(p), path) || (len = read_file(p, out, n)) < 0)
+		return -1;
+	if (len > 0 && out[len - 1] == '\n')
+		out[len - 1] = 0;
+	return 0;
+}
+
+static int hexval(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* the kernel's card name (mmc_card_id): "mmc" + host number + ":" + the RCA in hex, nothing else */
+static int card_name_ok(const char *s)
+{
+	const char *p = s + 3;
+
+	if (strncmp(s, "mmc", 3) || *p < '0' || *p > '9')
+		return 0;
+	while (*p >= '0' && *p <= '9')
+		p++;
+	if (*p++ != ':' || !*p)
+		return 0;
+	for (; *p; p++)
+		if (hexval(*p) < 0)
+			return 0;
+	return 1;
+}
+
+static char rw_why[200];
+
+/* one read of the reliable-write precondition; NULL when it holds, else the reason */
+static const char *relwrite_once(void)
+{
+	char val[64], p[512], link[256], xcsd[EXT_CSD_LEN * 2 + 64];
+	const char *card, *colon;
+	unsigned b166, b167, b222;
+	ssize_t n;
+	int r;
+
+	if (read_value(RW_FUA, val, sizeof(val)))
+		return "queue/fua of mmcblk0 cannot be read";
+	if (strcmp(val, "1")) {
+		snprintf(rw_why, sizeof(rw_why), "queue/fua of mmcblk0 is \"%.16s\", not 1", val);
+		return rw_why;
+	}
+	if (read_value(RW_WCACHE, val, sizeof(val)))
+		return "queue/write_cache of mmcblk0 cannot be read";
+	if (strcmp(val, "write back")) {
+		snprintf(rw_why, sizeof(rw_why), "queue/write_cache of mmcblk0 is \"%.16s\", not \"write back\"", val);
+		return rw_why;
+	}
+	if (rw_path(p, sizeof(p), RW_CARD) || (n = readlink(p, link, sizeof(link) - 1)) <= 0 ||
+	    (size_t)n >= sizeof(link) - 1)
+		return "the card of mmcblk0 cannot be named (no device link)";
+	link[n] = 0;
+	card = strrchr(link, '/');
+	card = card ? card + 1 : link;
+	if (!card_name_ok(card))
+		return "the card of mmcblk0 cannot be named (not mmcN:RCA)";
+	colon = strchr(card, ':');
+	r = snprintf(p, sizeof(p), "%s%s/%.*s/%s/ext_csd", sys_root ? sys_root : "", RW_DEBUGFS,
+		     (int)(colon - card), card, card);
+	if (r < 0 || (size_t)r >= sizeof(p))
+		return "the EXT_CSD path is too long";
+	n = read_file(p, xcsd, sizeof(xcsd));
+	if (n != EXT_CSD_LEN * 2 + 1 || xcsd[EXT_CSD_LEN * 2] != '\n')
+		return "EXT_CSD of the card cannot be read (no debugfs, or not 1024 hex digits and a newline)";
+	for (int i = 0; i < EXT_CSD_LEN * 2; i++)
+		if (hexval(xcsd[i]) < 0)
+			return "EXT_CSD of the card is not hex";
+	b166 = (unsigned)(hexval(xcsd[332]) << 4 | hexval(xcsd[333]));
+	b167 = (unsigned)(hexval(xcsd[334]) << 4 | hexval(xcsd[335]));
+	b222 = (unsigned)(hexval(xcsd[444]) << 4 | hexval(xcsd[445]));
+	if (!(b166 & 0x04)) {
+		snprintf(rw_why, sizeof(rw_why), "EXT_CSD EN_REL_WR is off (WR_REL_PARAM 0x%02x)", b166);
+		return rw_why;
+	}
+	if (b167 != 0x1f) {
+		snprintf(rw_why, sizeof(rw_why), "EXT_CSD WR_REL_SET is 0x%02x, not 0x1f", b167);
+		return rw_why;
+	}
+	if (b222 != 0x01) {
+		snprintf(rw_why, sizeof(rw_why), "EXT_CSD REL_WR_SEC_C is 0x%02x, not 0x01", b222);
+		return rw_why;
+	}
+	return NULL;
+}
+
+/* the reliable-write precondition, three tries 100 ms apart; NULL when it holds, else the last reason */
+static const char *relwrite_check(void)
+{
+	const struct timespec ts = { 0, 100 * 1000 * 1000 };
+	const char *why = NULL;
+
+	for (int i = 0; i < 3; i++) {
+		if (!(why = relwrite_once()))
+			return NULL;
+		if (i < 2)
+			nanosleep(&ts, NULL);
+	}
+	return why;
+}
+
 static void *aligned_sector(void)
 {
 	void *buf;
@@ -362,7 +534,7 @@ static int only_target_changed(const uint8_t *cur, const uint8_t *next, int slot
 static int usage(void)
 {
 	fprintf(stderr, "usage: uc-pxx-bootctl status | mark-successful --expect a|b [--token T] | "
-		"arm-trying --slot a   [--dry-run] [--file PATH [--boot-file PATH]]\n");
+		"arm-trying --slot a   [--dry-run] [--file PATH [--boot-file PATH] [--sysfs-root DIR]]\n");
 	return RC_REFUSED;
 }
 
@@ -379,6 +551,8 @@ int main(int argc, char **argv)
 			file_path = argv[++i];
 		else if (!strcmp(argv[i], "--boot-file") && i + 1 < argc)
 			boot_file = argv[++i];
+		else if (!strcmp(argv[i], "--sysfs-root") && i + 1 < argc)
+			sys_root = argv[++i];
 		else if (!strcmp(argv[i], "--token") && i + 1 < argc)
 			token = argv[++i];
 		else if (!strcmp(argv[i], "--expect") && i + 1 < argc) {
@@ -394,6 +568,11 @@ int main(int argc, char **argv)
 	arm = !strcmp(cmd, "arm-trying");
 	if (!mark && !arm && strcmp(cmd, "status"))
 		return usage();
+	/* the test stand-ins never act on the real eMMC (BOOTCTL-11c2afcd review N-2) */
+	if (!file_path && (boot_file || sys_root)) {
+		fprintf(stderr, "uc-pxx-bootctl: refusing: --boot-file and --sysfs-root are for tests, only with --file\n");
+		return RC_REFUSED;
+	}
 
 	if (!file_path && (why = check_device(mark && token ? expect : -1))) {
 		logmsg("refusing: %s", why);
@@ -477,8 +656,32 @@ int main(int argc, char **argv)
 		return RC_REFUSED;
 	}
 	if (!slot_bootable(next + 12) && !(mark && expect == 0 && slot_bootable(next + 8))) {
-		logmsg("internal error, slot B would not stay bootable");
+		logmsg("internal error, the new state fails the bootable-slot check");
 		return RC_REFUSED;
+	}
+	/*
+	 * The eMMC reliable-write precondition, on the real eMMC (with --file only when --sysfs-root names a
+	 * test folder). It is the last check, right before the device is opened for the write (the callers
+	 * hold /run/uc-pxx-abdata.lock), and it runs for --dry-run too. arm-trying: always refused when it
+	 * fails (B is successful, checked above). mark-successful: refused when the other slot is a
+	 * successful fallback; else marked as before, with the warning (see the header).
+	 */
+	if ((!file_path || sys_root) && (why = relwrite_check())) {
+		int other = mark ? !expect : 1;
+		const uint8_t *o = cur + 8 + 4 * other;
+
+		if (arm || (o[0] > 0 && o[2] == 1)) {
+			if (arm)
+				logmsg("refusing: eMMC reliable write not confirmed: %s; nothing written", why);
+			else
+				logmsg("refusing: eMMC reliable write not confirmed: %s; nothing written: slot %c stays "
+				       "trying, and U-Boot starts slot %c (successful) when its tries are used up",
+				       why, "ab"[expect], "ab"[other]);
+			return RC_REFUSED;
+		}
+		logmsg("WARNING: eMMC reliable write not confirmed: %s; slot %c is not a successful fallback "
+		       "{prio %u tries %u succ %u}, so slot %c is marked anyway (a refused mark would use up its tries "
+		       "with no proven slot left)", why, "ab"[other], o[0], o[1], o[2], "ab"[expect]);
 	}
 	describe(dry ? "would write" : "writing", next);
 	if (dry)

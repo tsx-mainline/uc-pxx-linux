@@ -17,8 +17,8 @@ At every step at least one slot must stay bootable.
 | `uc-pxx-flash-boot` | `/usr/sbin/uc-pxx-flash-boot` | Sets slot A to "trying", writes `boot_a` and checks the data |
 | `uc-pxx-arm-slot` | `/usr/sbin/uc-pxx-arm-slot` | Sets slot A to "trying" before an update changes `system_a` or `boot_a` |
 | `uc-pxx-slot` | `/usr/sbin/uc-pxx-slot` | Prints the slot that U-Boot started (`a` or `b`), from `androidboot.slot_suffix` in `/proc/device-tree/chosen/u-boot,bootargs`. Exit 1 on a RAM boot (no such property), exit 2 on none or more than one such word or another value. Writes nothing |
-| `uc-pxx-update-boot` | `/usr/sbin/uc-pxx-update-boot` | Package `uc-pxx-boot-tools` (tsx-aports). Puts the stock resource of `boot_b` into the image of `uc-pxx-kernel-lts` and writes `boot_a` through `uc-pxx-arm-slot` and `uc-pxx-flash-boot`. See below |
-| `uc-pxx-post-update` | `/usr/sbin/uc-pxx-post-update` | The board step of `tsx-autoupdate` after an install: checks the reviewed files, runs `uc-pxx-arm-slot` and `uc-pxx-update-boot write --yes`, and checks the A/B state. See "Kernel updates" |
+| `uc-pxx-update-boot` | `/usr/sbin/uc-pxx-update-boot` | Package `uc-pxx-boot-tools` (tsx-aports). Puts the stock resource of `boot_b` into the image of the selected kernel flavor (`uc-pxx-kernel-lts` or `uc-pxx-kernel-stable`) and writes `boot_a` through `uc-pxx-arm-slot` and `uc-pxx-flash-boot`. See below |
+| `uc-pxx-post-update` | `/usr/sbin/uc-pxx-post-update` | The board step of `tsx-autoupdate` after an install: checks the reviewed files and the kernel flavor, runs `uc-pxx-arm-slot` and `uc-pxx-update-boot write --yes`, and checks the A/B state. See "Kernel updates" |
 
 The service `uc-pxx-boot-ok` starts `uc-pxx-mark-boot` in the background.
 The sources are in this repository:
@@ -47,13 +47,35 @@ uc-pxx-bootctl arm-trying --slot a
   image that is in a boot partition.
 - `arm-trying` sets slot A to "trying" (priority 15, tries 7, successful 0).
   It requires slot B to be "successful" with priority 1 to 14.
-- No command changes the bytes of slot B.
+- No command changes the bytes of the other slot (`mark-successful`: the
+  slot that is not marked; `arm-trying`: slot B).
 - Every write checks the metadata first (magic, version, reserved bytes,
   big-endian CRC, legal slot states, at least one slot bootable). The tool
   keeps a copy of the sector and reads it back after the write.
+- The last check before a write of the eMMC is the reliable-write
+  precondition (owner 2026-11-20), the rule of `uc-pxx-arm-slot`:
+  `/sys/block/mmcblk0/queue/fua` 1, `queue/write_cache` "write back", and in
+  the card's EXT_CSD (`/sys/kernel/debug/<host>/<card>/ext_csd`, the card
+  of `/sys/block/mmcblk0/device`; 1024 hex digits and a newline) EN_REL_WR
+  set (bit 2 of byte 166), WR_REL_SET (byte 167) 0x1f and REL_WR_SEC_C
+  (byte 222) 1. The tool reads it three times, 100 ms apart, before it
+  gives up. It does not mount debugfs: OpenRC's `sysfs` service mounts it
+  at boot. When the rule does not hold:
+  - `arm-trying` refuses (exit 1, nothing written).
+  - `mark-successful` refuses (exit 1, nothing written) when the other slot
+    is a successful fallback (priority above 0, successful). The slot stays
+    "trying", uses up its tries, and U-Boot starts the other slot.
+  - When the other slot is not a successful fallback (both slots "trying"
+    after a reset of the metadata by U-Boot, or the other slot disabled),
+    `mark-successful` marks the slot as before and logs a warning. A refusal
+    there would use up the tries of both slots, and then no slot can boot.
+  - `status` does not read the rule.
 - Exit status: 0 done or nothing to do. 1 refused, the sector is unchanged.
   2 I/O error, the original sector was verified. 3 state unknown.
-- `--dry-run` and `--file PATH` (a 512-byte sector image) are for tests.
+- `--dry-run`, `--file PATH` (a 512-byte sector image), `--boot-file PATH`
+  and `--sysfs-root DIR` (a made-up `/sys` for the reliable-write check) are
+  for tests. The tool refuses `--boot-file` and `--sysfs-root` without
+  `--file`. `--dry-run` runs the reliable-write check too.
 
 ### uc-pxx-mark-boot
 
@@ -86,7 +108,19 @@ in this order and stops at the first one that fails:
 6. Take the lock `/run/uc-pxx-abdata.lock` without waiting. Stop when the
    flash wrapper or `uc-pxx-arm-slot` holds it, or when
    `/run/uc-pxx-slot-<slot>-changed` exists for the booted slot.
-7. Run `uc-pxx-bootctl mark-successful --expect <slot> --token <build
+7. Check the reliable-write precondition of the eMMC, with the lines of
+   `uc-pxx-arm-slot` (debugfs is mounted when it is not). It is there for a
+   unit whose `uc-pxx-bootctl` is 11c2afcd, which has no check of its own.
+   When the rule does not hold, the hook reads both slots with
+   `uc-pxx-bootctl status`. If the booted slot is already "successful", the
+   mark writes nothing: the hook logs that the rule failed and goes on to
+   step 8 (the tool says "already successful"). If the other slot is a successful fallback
+   (priority above 0, successful), the hook stops: the booted slot stays
+   "trying", uses up its tries, and U-Boot starts the other slot. Otherwise
+   (both slots "trying", or the other slot disabled) the hook logs a warning
+   and goes on to step 8, because a slot that is never marked uses up its
+   tries and then no slot can boot.
+8. Run `uc-pxx-bootctl mark-successful --expect <slot> --token <build
    token>`. The slot is the one that U-Boot started (`uc-pxx-slot`). Without
    it (a RAM boot) the hook stops before step 3 and marks nothing.
    On exit status 3 the hook lights the red status LED.
@@ -136,18 +170,26 @@ image uses up its tries, and U-Boot falls back to slot B.
 ### uc-pxx-update-boot
 
 The tool is in the package `uc-pxx-boot-tools` of tsx-aports, not in this
-repository. Its review gave GO in round 2 for the sha256
-`4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703`. The
-package pins this sha256, and the safety rules of the unit list it as an
-approved caller. Any other sha256 needs a new review.
+repository. Up to `uc-pxx-boot-tools` 0.2.1 it has the sha256
+`4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703` (LTS
+only; its review gave GO in round 2). From 0.2.4 it is the flavor-aware tool
+(0.2.3 was a test build only) with the sha256
+`b7e9304cd17b01b636e7120fdb40bc167e67eea0b64a441e1062d72a836b9ddc`. The
+package pins the sha256, `uc-pxx-post-update` checks it (`TOOL_SHA`), and the
+safety rules of the unit must list it as an approved caller before it runs on
+a unit. Any other sha256 needs a new review.
 
-The kernel package ships `/boot/uc-pxx-lts.img` without a resource. The
-tool adds the resource:
+The kernel packages ship `/boot/uc-pxx-lts.img` and `/boot/uc-pxx-stable.img`
+without a resource. The tool takes the image of the flavor that
+`KERNEL_FLAVOR` selects (see "Kernel flavors") and adds the resource:
 
 - `uc-pxx-update-boot write` takes the resource from `boot_b`, puts it into
   the image and writes `boot_a` through `uc-pxx-arm-slot` and
   `uc-pxx-flash-boot`. It opens the block devices read only. It accepts only
   the stock resource (see "The boot image rule").
+- `uc-pxx-update-boot flavor` checks `KERNEL_FLAVOR` and shows the flavor and
+  the image that a write uses. It reads only `/data/tsx/panel.conf` and
+  `/boot`. `status`, `check` and `write` show the flavor too.
 - `uc-pxx-update-boot extract BOOTIMG OUT` and `assemble TEMPLATE RES OUT`
   work offline, on files. They touch no device. A host installer can use
   them on a dump of `boot_b`.
@@ -171,9 +213,11 @@ reliable-write precondition of the eMMC (owner 2026-11-20): `queue/fua` 1 and
 mmc debugfs file `ext_csd`; debugfs is mounted when it is not) EN_REL_WR set
 (bit 2 of byte 166), WR_REL_SET (byte 167) 0x1f and REL_WR_SEC_C (byte 222) 1,
 the values of units 2 and 4. Any other value, or a value that cannot be read:
-exit 1, nothing changed. (`uc-pxx-bootctl` has no such check of its own: review
-BOOTCTL-11c2afcd I-1. The mark hook and `uc-pxx-flash-boot` call it without
-this check; a change of the binary or of those callers is its own review.)
+exit 1, nothing changed. (`uc-pxx-bootctl` 11c2afcd has no such check of its
+own: review BOOTCTL-11c2afcd I-1. The newer binary checks the same rule before
+each write, and the mark hook checks it before the mark; see above.
+`uc-pxx-flash-boot` arms with `uc-pxx-bootctl arm-trying`, so with the newer
+binary its arm checks the rule too.)
 
 The marker stays until the next boot. The hook of this boot never marks
 slot A again. The next boot marks A when it is healthy, because the token has
@@ -299,17 +343,20 @@ nothing itself. In this order it:
 
 1. Checks the reviewed files: `sha256sum -c
    /usr/share/uc-pxx/boot-control.sha256`, and the sha256 of
-   `uc-pxx-update-boot` must be the reviewed
-   `4de04b78b8a48a4cf4d79f22f18f2f69a6932a36398e4ba6ec0ac175483b3703`. A
+   `uc-pxx-update-boot` must be the reviewed one (`TOOL_SHA`, from 0.2.4
+   `b7e9304cd17b01b636e7120fdb40bc167e67eea0b64a441e1062d72a836b9ddc`). A
    mismatch gives 41, and nothing is armed or written.
-2. Runs `uc-pxx-arm-slot`, always. So slot A is "trying" {15,7,0} also when
+2. Checks the kernel flavor: `uc-pxx-update-boot flavor`. `KERNEL_FLAVOR`
+   must be `lts`, `stable` or empty. Any other value gives 1, and nothing is
+   armed or written.
+3. Runs `uc-pxx-arm-slot`, always. So slot A is "trying" {15,7,0} also when
    `boot_a` already holds the image (for example after a plain `apk
    upgrade`), and a restart after the step keeps the fallback.
-3. Runs `uc-pxx-update-boot write --yes`. When `boot_a` already holds the
-   image of the kernel package, the tool writes nothing and exits with 0. So
-   the step runs after every install that needs a restart (see "The update
-   rule") and is safe to run again.
-4. Checks the A/B state with `uc-pxx-bootctl status` (read only).
+4. Runs `uc-pxx-update-boot write --yes`. It writes the image of the selected
+   flavor. When `boot_a` already holds that image, the tool writes nothing
+   and exits with 0. So the step runs after every install that needs a
+   restart (see "The update rule") and is safe to run again.
+5. Checks the A/B state with `uc-pxx-bootctl status` (read only).
    It must show slot A "trying" {15,7,0}, slot B "successful" with priority
    1 to 14, and `libavb-would-boot: a`. A bad kernel then uses up the tries,
    and U-Boot falls back to slot B.
@@ -325,6 +372,7 @@ The status of the step decides what `tsx-autoupdate` does:
 |---|---|---|---|
 | All good | 0 | `boot_a` holds the kernel of the package, slot A trying | Restart by the restart rule. U-Boot starts the new kernel with 7 tries |
 | A reviewed file changed | 41 | Nothing armed or written | No restart. Held for a person |
+| `KERNEL_FLAVOR` is not `lts`, `stable` or empty | 1 | Nothing armed or written | No restart. The next install tries again. Set `KERNEL_FLAVOR` first |
 | `uc-pxx-arm-slot` exits 1, `uc-pxx-bootctl status` reads a valid state | 1 | Nothing written | No restart. The next install tries again. A hold stays a hold |
 | `uc-pxx-arm-slot` exits 1, `uc-pxx-bootctl status` fails (an invalid or unknown sector) | 40 | Nothing written. A restart may fail closed | No restart. Held for a person |
 | `uc-pxx-arm-slot` exits N (not 0 or 1) | 1N (13 = the A/B state is unknown) | Nothing written | No restart. Held for a person |
@@ -336,6 +384,22 @@ The status of the step decides what `tsx-autoupdate` does:
 | The tool exits 30 | 30 | A signal ended a wrapper. `boot_a` may be partial | No restart. Held for a person |
 | The tool exits with another status | the same | Unknown | No restart. Held for a person |
 | The A/B check fails | 40 | A restart may have no fallback | No restart. Held for a person |
+
+"Nothing armed" and "Nothing written" in the table are about the step
+itself. After an install that needs a restart, the pre hook armed slot A
+before `apk upgrade` ("The update rule"), so slot A is still "trying"
+{15,7,0} when the step stops with 1 (the flavor check, or an arm refusal):
+slot B stays the fallback, and the marker `/run/uc-pxx-slot-a-changed`
+keeps the hook from marking slot A in this boot. In the safety net the pre
+hook did not arm, so slot A is still "successful" (the window of "The update
+rule"). In both cases nothing restarts (`retry 1` blocks the Restart button,
+`hold retry 1`), and the next install or `tsx-autoupdate post-update` runs
+the full step again.
+
+An arm refusal is also what `uc-pxx-arm-slot` and `uc-pxx-bootctl` give when
+the eMMC reliable-write precondition does not hold (see `uc-pxx-arm-slot`
+and `uc-pxx-bootctl`): exit 1, nothing written, and the step's 1 ("try again
+later") while `uc-pxx-bootctl status` reads a valid state.
 
 A hold stops every install and restart of `tsx-autoupdate` until a person
 checks the unit and runs `tsx-autoupdate post-update`. Home Assistant shows
@@ -384,6 +448,74 @@ post-update` after it.
 The installer runs from RAM (`uc-pxx-inst`, a `fastboot boot` image) with
 its own reviewed A/B writer (`uc-pxx-bootctl-inst`), not with this tool.
 
+### Kernel flavors
+
+The panel has two kernel flavors (see [kernel.md](kernel.md)):
+
+| Flavor | Package | Image |
+|---|---|---|
+| `lts` (the default) | `uc-pxx-kernel-lts` | `/boot/uc-pxx-lts.img` |
+| `stable` | `uc-pxx-kernel-stable` | `/boot/uc-pxx-stable.img` |
+
+`uc-pxx-kernel-lts` is always installed (`uc-pxx-board` depends on it), and
+the installer installs only LTS. `uc-pxx-kernel-stable` is installed only
+when a person adds it. Both packages install side by side: each has its own
+image, module tree and release file.
+
+`KERNEL_FLAVOR` of `tsx-config` (in `/data/tsx/panel.conf`, also on the setup
+page) selects the image that `uc-pxx-update-boot` writes into `boot_a`:
+
+- not set or empty: `lts`
+- `lts` or `stable`: that flavor
+- any other value: refused. `uc-pxx-post-update` stops before the arm with
+  status 1, and nothing is armed or written
+- `stable` while `/boot/uc-pxx-stable.img` does not exist (the package is not
+  installed): the tool uses the LTS image and says so. It never uses the
+  stable image unless `KERNEL_FLAVOR` is `stable`
+
+The image of either flavor gets the same checks (the model, the stock
+resource, the build token, the size). A switch is a kernel update like any
+other: it goes through the update rule above. Slot A is armed first, the
+write is read back, and the restart starts the new kernel with 7 tries. Slot
+B is not changed. It keeps its own kernel and stays the fallback. A kernel
+that does not boot uses up its tries, and U-Boot starts slot B.
+
+To switch to `stable`:
+
+1. `tsx-config set KERNEL_FLAVOR stable` (or the setup page).
+2. Add the package to `/etc/apk/world`, so that the next update installs
+   it: `echo uc-pxx-kernel-stable >> /etc/apk/world`. Do not use `apk add`:
+   it installs at once, outside `tsx-autoupdate`.
+3. Install from Home Assistant, or run `tsx-autoupdate now`. The check lists
+   `uc-pxx-kernel-stable` as a new package. The install arms slot A, installs
+   the package, writes the stable image into `boot_a` (`uc-pxx-post-update`)
+   and restarts. After a healthy boot the hook marks slot A.
+
+To switch back to `lts`:
+
+1. `tsx-config set KERNEL_FLAVOR lts` (or the setup page).
+   `tsx-autoupdate status` then shows `boot: boot_a does not hold the kernel
+   of the package`.
+2. Run `tsx-autoupdate post-update` (it arms slot A and writes the LTS
+   image), then restart (Install, or `reboot`). The next install of any
+   package does the same step.
+3. To remove the stable package, delete its line in `/etc/apk/world`. The
+   next install removes it.
+
+While `uc-pxx-kernel-stable` is installed, an upgrade of it always needs a
+restart, also with `KERNEL_FLAVOR` `lts`: its name matches the name rule of
+`tsx-autoupdate` (`uc-pxx-kernel*`), and the name rule is a floor that holds
+before the restart class by files (`TSX_RESTART_BY_FILES=on`) is asked; its
+files (`/boot`, `/lib/modules`) are on the boot path of that rule too. So the
+pre hook arms slot A, the step finds the LTS image in `boot_a`, writes
+nothing, and the panel restarts into the same kernel. A change of
+`KERNEL_FLAVOR` alone installs no package: it takes effect at the next
+install that needs a restart, or at `tsx-autoupdate post-update`.
+
+`/data` is shared by both slots, so `KERNEL_FLAVOR` is too. A slot without
+the stable package writes LTS (the fallback above). In a boot of slot B
+the step writes nothing (the slot-A guard of the wrappers).
+
 ## The boot image rule
 
 Every `boot_a` image must carry the stock resource, with the sha256
@@ -394,7 +526,7 @@ counted before that point. A bad resource can hang U-Boot at every reset, and
 then slot B is never tried. `uc-pxx-flash-boot` does not check the resource.
 So check it before each write: read the header, then compute the sha256 of
 the `second` part. Never write an image without a resource, for example
-`/boot/uc-pxx-lts.img` as the package ships it.
+`/boot/uc-pxx-lts.img` or `/boot/uc-pxx-stable.img` as the packages ship them.
 
 ## The flash rule
 
@@ -439,16 +571,37 @@ The script builds with `-O2 -Wall -Wextra -Werror -static` and runs
 `tools/uc-pxx-bootctl/test.py` under qemu. The test checks the output of the
 tool with its own code, not with the logic of the tool. It uses synthetic
 sectors (bad CRC byte order, illegal slot states, no bootable slot, token
-cases). Give captured real sectors with `SECTORS=DIR` (files `*.bin`).
+cases) and made-up `/sys` folders for the reliable-write precondition (every
+refusal, the mark without a successful fallback, and the same results as
+without the check when the rule holds). Give captured real sectors with
+`SECTORS=DIR` (files `*.bin`).
+
+`tools/uc-pxx-bootctl/faults/` has two more host tests (x86-64, never on a
+panel; the commands are at the top of each file). `faults.py` runs a host
+build on its real device path through an `LD_PRELOAD` shim (`shim.c`) that
+moves the fixed `/sys` and `/dev` paths into a folder, adds faults (a value
+that cannot be read, a value that changes after the check, a write error, a
+process that dies in the middle of the sector) and records the order of the
+calls. `torn.py` builds every torn sector of every write of the tool from
+every pair of legal slot states and counts the valid ones.
 
 Two more tests use the binary. `kernel/tests/test-mkimage.sh` checks that the
 embedded device tree has the token and that the header name equals it.
 `rootfs/tests/test-mark-boot.sh` runs the hook and `uc-pxx-arm-slot` on a
-sector file. Give it a program that runs on the host:
+sector file, and `uc-pxx-post-update` with the real `uc-pxx-arm-slot` and
+the binary (only `uc-pxx-update-boot` is a stub there): a failed
+reliable-write precondition gives the step's 1 ("try again later") with the
+sector unchanged, and a failed flavor check gives 1 before the arm. Give it a
+program that runs on the host:
 
 ```
 UC_PXX_BOOTCTL_RUN="qemu-aarch64-static ./uc-pxx-bootctl-aarch64" sh rootfs/tests/test-mark-boot.sh
 ```
+
+With `UC_PXX_BOOTCTL_SYSROOT=1` the binary gets the made-up `/sys` of the
+test too (`--sysfs-root`), so its own reliable-write check runs with the
+check of the hook. Without it the test runs the check of the hook alone (and
+also runs with 11c2afcd, which has no `--sysfs-root`).
 
 Two tests check the service `uc-pxx-boot-ok` with a stub hook.
 `rootfs/tests/test-boot-ok.sh` runs `start` and `stop` with stub OpenRC

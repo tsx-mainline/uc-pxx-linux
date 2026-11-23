@@ -1,6 +1,7 @@
 #!/bin/sh
-# Host test for the boot-marking hook (rootfs/overlay/etc/uc-pxx-mark-boot.sh)
-# and for uc-pxx-arm-slot. The scripts run from a copy whose fixed paths point
+# Host test for the boot-marking hook (rootfs/overlay/etc/uc-pxx-mark-boot.sh),
+# for uc-pxx-arm-slot, and for uc-pxx-post-update with the real uc-pxx-arm-slot
+# and uc-pxx-bootctl (a stub uc-pxx-update-boot). The scripts run from a copy whose fixed paths point
 # into a temporary directory. They use the real uc-pxx-bootctl on a sector
 # file, so this test needs a program that runs on the host:
 #   UC_PXX_BOOTCTL_RUN="qemu-aarch64-static /path/uc-pxx-bootctl-aarch64" sh rootfs/tests/test-mark-boot.sh
@@ -29,7 +30,13 @@ for s in HOOK ARM; do
 	    -e "s#/proc/device-tree/chosen/u-boot,bootargs#$T/ubootargs#g" \
 	    -e 's/^RUNLEVEL_WAIT_SECS=600/RUNLEVEL_WAIT_SECS=0/' "$src" > "$T/$s.sh"
 done
-printf '#!/bin/sh\nexec %s "$@" --file %s/sector --boot-file %s/boot.img\n' "$UC_PXX_BOOTCTL_RUN" "$T" "$T" > "$T/bin/uc-pxx-bootctl"
+# UC_PXX_BOOTCTL_SYSROOT=1: a uc-pxx-bootctl with its own reliable-write check (newer than 11c2afcd) gets the
+# made-up /sys of this test (--sysfs-root); unset: the binary skips its check (--file), so the hook's check is
+# tested alone (and 11c2afcd, which has no such option, runs too)
+SR=
+[ -n "${UC_PXX_BOOTCTL_SYSROOT:-}" ] && SR=" --sysfs-root $T/sysroot"
+printf '#!/bin/sh\nexec %s "$@" --file %s/sector --boot-file %s/boot.img%s\n' "$UC_PXX_BOOTCTL_RUN" "$T" "$T" "$SR" > "$T/bin/uc-pxx-bootctl"
+mkdir -p "$T/sysroot/sys/kernel"; ln -s "$T/sysblock" "$T/sysroot/sys/block"; ln -s "$T/debug" "$T/sysroot/sys/kernel/debug"
 # the real uc-pxx-slot, reading $T/ubootargs (the stand-in of /proc/device-tree/chosen/u-boot,bootargs).
 # boot.img is the stand-in of the boot partition of the slot that the hook expects.
 sed "s#/proc/device-tree/chosen/u-boot,bootargs#$T/ubootargs#g" "$HERE/overlay/usr/sbin/uc-pxx-slot" > "$T/bin/uc-pxx-slot"
@@ -171,6 +178,99 @@ reset; mksector 14,0,1 15,7,0; ubootargs _b; touch "$T/run/uc-pxx-slot-a-changed
 reset; mksector 14,0,1 15,7,0; ubootargs _b; touch "$T/run/uc-pxx-slot-b-changed"; hook; rc=$?
 { [ $rc = 1 ] && [ "$(ab)" = " 14 0 1 0 15 7 0 0" ]; } && ok "slot B started, the marker uc-pxx-slot-b-changed: no mark" || bad "marked B with its marker present (rc $rc)"
 
+echo "== the hook: the reliable-write precondition (owner 2026-11-20) =="
+# hookrw TEXT SECTOR-A SECTOR-B SLOT WANT: the hook with the made-up eMMC as it is now; WANT is "refused"
+# (rc 1, sector unchanged, "NOT marking") or "marked" (rc 0, the booted slot {prio,0,1}, the other slot unchanged,
+# the warning in the log) or "noop" (the booted slot is already successful: rc 0, sector unchanged, only the line
+# "... already successful, nothing to write", no "NOT marking" and no warning; review MINOR-1). The made-up eMMC
+# is restored after.
+hookrw() {
+	mksector "$2" "$3"; ubootargs "_$4"; before=$(ab)
+	PATH="$T/bin:$PATH" sh "$T/HOOK.sh" >/dev/null 2>&1; rc=$?
+	if [ "$5" = noop ]; then
+		{ [ $rc = 0 ] && [ "$(ab)" = "$before" ] && grep -q "reliable write not confirmed.*already successful, nothing to write" "$T/kmsg" &&
+		  ! grep -q -e "NOT marking" -e "WARNING" "$T/kmsg"; } &&
+			ok "$1: already successful, nothing written, no false NOT marking or warning" || bad "$1 (rc $rc, $before -> $(ab), $(cat "$T/kmsg"))"
+	elif [ "$5" = refused ]; then
+		{ [ $rc = 1 ] && [ "$(ab)" = "$before" ] && grep -q "reliable write not confirmed.*NOT marking" "$T/kmsg"; } &&
+			ok "$1: no mark, sector unchanged" || bad "$1 (rc $rc, $before -> $(ab), $(tail -1 "$T/kmsg"))"
+	else
+		if [ "$4" = a ]; then want=$(echo "$2" | cut -d, -f1); want=" $want 0 1 0 $(echo "$3" | tr , ' ') 0"
+		else want=$(echo "$3" | cut -d, -f1); want=" $(echo "$2" | tr , ' ') 0 $want 0 1 0"; fi
+		{ [ $rc = 0 ] && [ "$(ab)" = "$want" ] && grep -q "WARNING: eMMC reliable write not confirmed" "$T/kmsg"; } &&
+			ok "$1: marked anyway (no successful fallback), the warning logged" || bad "$1 (rc $rc, $before -> $(ab), want $want)"
+	fi
+	mkemmc
+}
+for c in "fua0:queue/fua 0" "wt:write_cache write through" "rel10:EN_REL_WR off (WR_REL_PARAM 0x10)" \
+	"set0f:WR_REL_SET 0x0f" "sec0:REL_WR_SEC_C 0" "nocsd:no EXT_CSD file" "hex:an EXT_CSD that is not hex" \
+	"nolink:no card link" "nofua:no queue/fua" "short:EXT_CSD of 1022 hex digits"; do
+	k=${c%%:*} txt=${c#*:}
+	for st in "15,7,0 14,0,1 a refused A trying, B successful" "14,0,1 15,7,0 b refused B trying, A successful" \
+		"15,6,0 14,7,0 a marked both trying (a libavb reset), A booted" "15,7,0 0,0,0 a marked A trying, B disabled" \
+		"0,0,0 15,7,0 b marked B trying, A disabled" "15,7,0 0,0,1 a marked A trying, B successful with priority 0" \
+		"15,3,0 14,0,1 a refused A trying 3, B successful 14" \
+		"15,0,1 14,0,1 a noop A successful, B successful (the steady state)" "15,0,1 14,7,0 a noop A successful, B trying" \
+		"14,0,1 15,0,1 b noop B successful, A successful" "0,0,0 15,0,1 b noop B successful, A disabled"; do
+		# shellcheck disable=SC2086 # the words of the case
+		set -- $st; sa=$1 sb=$2 sl=$3 want=$4; shift 4
+		reset
+		case $k in
+		fua0) echo 0 > "$T/sysblock/mmcblk0/queue/fua";;
+		wt) echo "write through" > "$T/sysblock/mmcblk0/queue/write_cache";;
+		rel10) mkcsd 10 1f 01;;
+		set0f) mkcsd 14 0f 01;;
+		sec0) mkcsd 14 1f 00;;
+		nocsd) rm -f "$T/debug/mmc0/mmc0:0001/ext_csd";;
+		hex) echo "zz" > "$T/debug/mmc0/mmc0:0001/ext_csd";;
+		nolink) rm -f "$T/sysblock/mmcblk0/device";;
+		nofua) rm -f "$T/sysblock/mmcblk0/queue/fua";;
+		short) printf '%01022d\n' 0 > "$T/debug/mmc0/mmc0:0001/ext_csd";;
+		esac
+		hookrw "$txt, $*" "$sa" "$sb" "$sl" "$want"
+	done
+done
+# the precondition holds, also with other bits of WR_REL_PARAM set: marks, no warning
+reset; mkcsd 15 1f 01; hook; rc=$?
+{ [ $rc = 0 ] && marked && ! grep -q "reliable write" "$T/kmsg"; } && ok "WR_REL_PARAM 0x15: marks, no warning" || bad "WR_REL_PARAM 0x15 (rc $rc)"
+mkemmc
+reset; hook; rc=$?
+{ [ $rc = 0 ] && marked && ! grep -q "reliable write" "$T/kmsg"; } && ok "the values of units 2 and 4: marks, no warning" || bad "units 2/4 values (rc $rc)"
+# debugfs not mounted: the hook mounts it (as uc-pxx-arm-slot), then reads EXT_CSD
+reset; mv "$T/debug/mmc0/mmc0:0001/ext_csd" "$T/ext_csd.away"; : > "$T/mounts"
+printf '#!/bin/sh\necho "$*" >> %s/mount.log\n[ "$*" = "-t debugfs debugfs %s/debug" ] && mv %s/ext_csd.away %s/debug/mmc0/mmc0:0001/ext_csd\nexit 0\n' "$T" "$T" "$T" "$T" > "$T/bin/mount"
+chmod 755 "$T/bin/mount"; rm -f "$T/mount.log"; hook; rc=$?
+{ [ $rc = 0 ] && marked && [ "$(cat "$T/mount.log" 2>/dev/null)" = "-t debugfs debugfs $T/debug" ]; } && ok "debugfs not mounted: the hook mounts it, then marks" || bad "debugfs mount (rc $rc, $(cat "$T/mount.log" 2>/dev/null))"
+reset; mv "$T/debug/mmc0/mmc0:0001/ext_csd" "$T/ext_csd.away"; : > "$T/mounts"
+printf '#!/bin/sh\necho "$*" >> %s/mount.log\nexit 32\n' "$T" > "$T/bin/mount"; rm -f "$T/mount.log"; hook; rc=$?
+{ [ $rc = 1 ] && unchanged && [ -s "$T/mount.log" ]; } && ok "debugfs cannot be mounted: no mark (B successful), sector unchanged" || bad "debugfs mount failure (rc $rc)"
+rm -f "$T/bin/mount" "$T/ext_csd.away"; mkemmc
+# a status that cannot be read (an invalid sector): counts as no fallback; uc-pxx-bootctl then refuses the mark itself
+reset; echo 0 > "$T/sysblock/mmcblk0/queue/fua"; printf 'X' | dd of="$T/sector" bs=1 seek=1 conv=notrunc 2>/dev/null
+cp "$T/sector" "$T/sector.before"; hook; rc=$?
+{ [ $rc = 1 ] && cmp -s "$T/sector" "$T/sector.before"; } && ok "precondition fails and the sector is invalid: no write (uc-pxx-bootctl refuses)" || bad "invalid sector (rc $rc)"
+mkemmc
+# the place of the check: after the lock and the marker, right before the mark; the same reads as uc-pxx-arm-slot
+ll=$(grep -n '^exec 9>/run/uc-pxx-abdata.lock' "$HOOK" | cut -d: -f1)
+ml=$(grep -n '^if \[ -e "/run/uc-pxx-slot-\$SLOT-changed" \]' "$HOOK" | cut -d: -f1)
+pl=$(grep -n '^relwrite_why=$' "$HOOK" | cut -d: -f1)
+bl=$(grep -n '^/usr/sbin/uc-pxx-bootctl mark-successful' "$HOOK" | cut -d: -f1)
+{ [ -n "$ll" ] && [ -n "$ml" ] && [ -n "$pl" ] && [ -n "$bl" ] && [ "$ll" -lt "$pl" ] && [ "$ml" -lt "$pl" ] && [ "$pl" -lt "$bl" ]; } &&
+	ok "the hook checks after the lock and the marker, right before the mark" || bad "the place of the check ($ll $ml $pl $bl)"
+same=0
+for l in 'xcsd=$dbg/${card%%:*}/$card/ext_csd' '[ -r "$xcsd" ] || grep -qs " $dbg debugfs " /proc/mounts || mount -t debugfs debugfs "$dbg" 2>/dev/null' \
+	"ec=\$(tr -d '\\n' < \"\$xcsd\" 2>/dev/null)" 'case $ec in *[!0-9a-fA-F]*) ec=;; esac' \
+	"csd() { printf '%d' \"0x\$(printf '%s' \"\$ec\" | cut -c\$(( \$1 * 2 + 1 ))-\$(( \$1 * 2 + 2 )))\"; }" \
+	'card=$(readlink -f "$qd/device" 2>/dev/null); card=${card##*/}' 'qd=/sys/block/mmcblk0' 'dbg=/sys/kernel/debug'; do
+	if sed 's/^[[:space:]]*//' "$HOOK" | grep -qxF "$l" && sed 's/^[[:space:]]*//' "$ARM" | grep -qxF "$l"; then :; else same=1; echo "    not in both: $l"; fi
+done
+[ $same = 0 ] && ok "the hook reads the card, debugfs and EXT_CSD with the lines of uc-pxx-arm-slot" || bad "the hook and uc-pxx-arm-slot read EXT_CSD differently"
+for v in '\$(( \$(csd 166) & 4 ))' '"\$(csd 167)" !*= 31' '"\$(csd 222)" !*= 1 ' \
+	'"\$(cat "\$qd/queue/fua" 2>/dev/null)" !*= 1 ' '"\$(cat "\$qd/queue/write_cache" 2>/dev/null)" !*= "write back"' \
+	'\${#ec} -[lg][te] 1024'; do
+	grep -q "$v" "$HOOK" && grep -q "$v" "$ARM" && ok "the same value test in both: $v" || bad "the value test differs: $v"
+done
+
 echo "== uc-pxx-arm-slot =="
 reset; mksector 15,0,1 14,0,1
 PATH="$T/bin:$PATH" sh "$T/ARM.sh" >/dev/null 2>&1; rc=$?
@@ -252,5 +352,53 @@ reset; ( flock -n 9 && sleep 3 ) 9> "$T/run/uc-pxx-abdata.lock" & sleep 1
 mksector 15,0,1 14,0,1
 PATH="$T/bin:$PATH" sh "$T/ARM.sh" >/dev/null 2>&1; rc=$?; wait
 { [ $rc = 0 ] && unchanged; } && ok "arm-slot waits for the lock, then arms" || bad "arm-slot did not wait for the lock (rc $rc)"
+echo "== uc-pxx-post-update with the real uc-pxx-arm-slot and uc-pxx-bootctl (a stub uc-pxx-update-boot) =="
+# The step's own copy: its fixed paths point into $T; uc-pxx-update-boot is a stub ("flavor" exits with fl.rc,
+# "write --yes" writes UBW to pu-order); the list holds the stub and the copy of uc-pxx-arm-slot.
+printf '#!/bin/sh\ncase "$1" in\nflavor) echo "flavor stub"; exit "$(cat "%s/fl.rc" 2>/dev/null || echo 0)";;\nwrite) echo UBW >> "%s/pu-order"; exit 0;;\nesac\nexit 9\n' "$T" "$T" > "$T/bin/pu-update-boot"
+chmod 755 "$T/bin/pu-update-boot" "$T/ARM.sh"
+sha256sum "$T/ARM.sh" "$T/bin/pu-update-boot" > "$T/pu-list"
+sed -e "s#^LIST=/usr/share/uc-pxx/boot-control.sha256 ARM=/usr/sbin/uc-pxx-arm-slot TOOL=/usr/sbin/uc-pxx-update-boot BOOTCTL=/usr/sbin/uc-pxx-bootctl\$#LIST=$T/pu-list ARM=$T/ARM.sh TOOL=$T/bin/pu-update-boot BOOTCTL=$T/bin/uc-pxx-bootctl#" \
+    -e "s#^TOOL_SHA=.*#TOOL_SHA=$(sha256sum "$T/bin/pu-update-boot" | cut -c1-64)#" -e "s#/dev/kmsg#$T/kmsg#g" \
+    "$HERE/overlay/usr/sbin/uc-pxx-post-update" > "$T/PU.sh"
+{ grep -q "^LIST=$T/pu-list " "$T/PU.sh" && grep -q "^TOOL_SHA=$(sha256sum "$T/bin/pu-update-boot" | cut -c1-64)\$" "$T/PU.sh"; } && ok "the stub copy of uc-pxx-post-update" || bad "the stub copy of uc-pxx-post-update: a path did not change"
+pu() {  # pu: run the step from E1 (A{15,0,1} B{14,0,1}, slot A), output in pu.out
+	PATH="$T/bin:$PATH" sh "$T/PU.sh" > "$T/pu.out" 2>&1
+}
+pureset() { reset; mksector "${1:-15,0,1}" "${2:-14,0,1}"; rm -f "$T/pu-order"; echo 0 > "$T/fl.rc"; }
+pureset; pu; rc=$?
+{ [ $rc = 0 ] && [ "$(ab)" = " 15 7 0 0 14 0 1 0" ] && [ "$(cat "$T/pu-order" 2>/dev/null)" = UBW ] && [ -e "$T/run/uc-pxx-slot-a-changed" ]; } &&
+	ok "the rule holds: the step arms A {15,7,0}, runs the write, the restart check passes (0)" || bad "the step with the rule holding (rc $rc, $(ab), $(cat "$T/pu.out"))"
+pureset; echo 0 > "$T/sysblock/mmcblk0/queue/fua"; pu; rc=$?
+{ [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 0 1 0" ] && [ ! -e "$T/pu-order" ] && [ ! -e "$T/run/uc-pxx-slot-a-changed" ] &&
+  grep -q 'uc-pxx-arm-slot refused (1). Nothing written. The A/B state reads as valid. The running kernel stays. Try again later.' "$T/pu.out"; } &&
+	ok "the reliable-write precondition fails (queue/fua 0): arm-slot refuses, the step says try again later (1), sector unchanged, no write" || bad "the step with fua 0 (rc $rc, $(ab), $(cat "$T/pu.out"))"
+mkemmc
+pureset; mkcsd 14 0f 01; pu; rc=$?
+{ [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 0 1 0" ] && [ ! -e "$T/pu-order" ] && grep -q 'Try again later' "$T/pu.out"; } &&
+	ok "the reliable-write precondition fails (WR_REL_SET 0x0f): the step's 1, sector unchanged" || bad "the step with WR_REL_SET 0x0f (rc $rc, $(ab))"
+mkemmc
+if [ -n "$SR" ]; then
+	# an EXT_CSD text that the shell check of arm-slot accepts (at least 1024 hex digits) and the binary refuses
+	# (exactly 1024 and one newline): the binary's own refusal reaches the step as arm-slot's 1
+	pureset; python3 -I -c 'import sys; b=bytearray(512); b[166]=0x14; b[167]=0x1f; b[222]=1; open(sys.argv[1],"w").write(b.hex()+"00\n")' "$T/debug/mmc0/mmc0:0001/ext_csd"
+	pu; rc=$?
+	{ [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 0 1 0" ] && [ ! -e "$T/pu-order" ] && grep -q 'Try again later' "$T/pu.out"; } &&
+		ok "uc-pxx-bootctl's own check refuses the arm (an EXT_CSD of 1026 hex digits): the step's 1, sector unchanged" || bad "the binary's refusal through the step (rc $rc, $(ab), $(cat "$T/pu.out"))"
+	mkemmc
+fi
+pureset; echo 1 > "$T/fl.rc"; pu; rc=$?
+{ [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 0 1 0" ] && [ ! -e "$T/pu-order" ] && [ ! -e "$T/run/uc-pxx-slot-a-changed" ] && grep -q 'the kernel flavor check failed' "$T/pu.out"; } &&
+	ok "the flavor check fails: 1 before the arm, sector unchanged, no marker, no write" || bad "the step with a failed flavor check (rc $rc, $(ab))"
+pureset 15,7,0 14,0,1; echo 1 > "$T/fl.rc"; pu; rc=$?
+{ [ $rc = 1 ] && [ "$(ab)" = " 15 7 0 0 14 0 1 0" ] && [ ! -e "$T/pu-order" ]; } &&
+	ok "the flavor check fails after the pre hook armed A: 1, A stays trying {15,7,0}, B successful" || bad "the flavor check after an arm (rc $rc, $(ab))"
+pureset 15,0,1 14,3,0; pu; rc=$?
+{ [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 3 0 0" ] && [ ! -e "$T/pu-order" ]; } &&
+	ok "B not successful: the binary refuses the arm, the A/B state reads as valid: the step's 1, sector unchanged" || bad "the step with B trying (rc $rc, $(ab))"
+pureset; printf 'XXXX' | dd of="$T/sector" bs=1 seek=28 conv=notrunc 2>/dev/null; pu; rc=$?
+{ [ $rc = 40 ] && [ ! -e "$T/pu-order" ]; } && ok "a bad CRC: the arm refuses and status fails: 40 (held for a person), no write" || bad "the step with a bad CRC (rc $rc)"
+pureset; ubootargs _b; pu; rc=$?
+{ [ $rc = 1 ] && [ "$(ab)" = " 15 0 1 0 14 0 1 0" ] && [ ! -e "$T/pu-order" ]; } && ok "slot B running: arm-slot refuses (its slot-A guard), the step's 1, sector unchanged" || bad "the step on slot B (rc $rc, $(ab))"
 echo "$N ok, $F failed"
 [ "$F" = 0 ]

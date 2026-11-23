@@ -89,6 +89,54 @@ if [ -e "/run/uc-pxx-slot-$SLOT-changed" ]; then
 	log "slot $SLOT was changed during this boot, NOT marking"
 	exit 1
 fi
+# The eMMC reliable-write precondition (owner 2026-11-20: "you must ensure [both slots unbootable] is impossible";
+# RULES.md, the cardinal rule), the rule of uc-pxx-arm-slot: the queue of mmcblk0 has FUA on and the write cache
+# "write back", and the card's EXT_CSD has EN_REL_WR (bit 2 of WR_REL_PARAM, byte 166), WR_REL_SET (byte 167) 0x1f
+# and REL_WR_SEC_C (byte 222) 1 (debugfs is mounted when it is not). A uc-pxx-bootctl newer than 11c2afcd checks the
+# same itself; this check is for a unit whose binary is older. When it fails, the mark is left out only while the
+# other slot is a successful fallback (priority > 0, successful): this slot stays trying, its tries run down, and
+# U-Boot starts the other slot. When the other slot is not (both trying after a libavb reset, or the other slot
+# disabled), a left-out mark would use up this slot's tries with no proven slot left: the hook then marks as before.
+# When this slot is already successful, the mark writes nothing: the hook only logs that the rule failed.
+relwrite_why=
+qd=/sys/block/mmcblk0
+if [ "$(cat "$qd/queue/fua" 2>/dev/null)" != 1 ]; then relwrite_why="queue/fua of mmcblk0 is not 1"
+elif [ "$(cat "$qd/queue/write_cache" 2>/dev/null)" != "write back" ]; then relwrite_why="queue/write_cache of mmcblk0 is not write back"
+else
+	card=$(readlink -f "$qd/device" 2>/dev/null); card=${card##*/}
+	case $card in mmc[0-9]*:*) ;; *) relwrite_why="the card of mmcblk0 cannot be named (${card:-none})";; esac
+fi
+if [ -z "$relwrite_why" ]; then
+	dbg=/sys/kernel/debug
+	xcsd=$dbg/${card%%:*}/$card/ext_csd
+	[ -r "$xcsd" ] || grep -qs " $dbg debugfs " /proc/mounts || mount -t debugfs debugfs "$dbg" 2>/dev/null
+	ec=$(tr -d '\n' < "$xcsd" 2>/dev/null)
+	case $ec in *[!0-9a-fA-F]*) ec=;; esac
+	csd() { printf '%d' "0x$(printf '%s' "$ec" | cut -c$(( $1 * 2 + 1 ))-$(( $1 * 2 + 2 )))"; }
+	if [ ${#ec} -lt 1024 ]; then relwrite_why="EXT_CSD of $card cannot be read ($xcsd)"
+	elif [ $(( $(csd 166) & 4 )) != 4 ]; then relwrite_why="EXT_CSD EN_REL_WR is off (WR_REL_PARAM $(csd 166))"
+	elif [ "$(csd 167)" != 31 ]; then relwrite_why="EXT_CSD WR_REL_SET is $(csd 167), not 0x1f"
+	elif [ "$(csd 222)" != 1 ]; then relwrite_why="EXT_CSD REL_WR_SEC_C is $(csd 222), not 1"
+	fi
+fi
+if [ -n "$relwrite_why" ]; then
+	# the other slot from the tool's own decode (read only, under the lock); a state that cannot be read counts as
+	# "not a fallback" (uc-pxx-bootctl then refuses the mark of an invalid sector by itself)
+	set -f
+	# shellcheck disable=SC2046 # four numbers
+	set -- $(/usr/sbin/uc-pxx-bootctl status 2>&1 | sed -n 's/.*current: A{prio \([0-9]*\) tries [0-9]* succ \([0-9]*\)} B{prio \([0-9]*\) tries [0-9]* succ \([0-9]*\)}.*/\1 \2 \3 \4/p' | head -n 1)
+	set +f
+	if [ "$SLOT" = a ]; then oslot=b ms=${2:-0} op=${3:-0} os=${4:-0}; else oslot=a ms=${4:-0} op=${1:-0} os=${2:-0}; fi
+	if [ "$ms" = 1 ]; then
+		# already successful: the mark below writes nothing (uc-pxx-bootctl: "already successful")
+		log "eMMC reliable write not confirmed: $relwrite_why; slot $SLOT is already successful, nothing to write"
+	elif [ "$op" -gt 0 ] && [ "$os" = 1 ]; then
+		log "eMMC reliable write not confirmed: $relwrite_why; NOT marking: slot $SLOT stays trying, and U-Boot starts slot $oslot (successful) when its tries are used up"
+		exit 1
+	else
+		log "WARNING: eMMC reliable write not confirmed: $relwrite_why; slot $oslot is not a successful fallback, so slot $SLOT is marked anyway (a left-out mark would use up its tries with no proven slot left)"
+	fi
+fi
 /usr/sbin/uc-pxx-bootctl mark-successful --expect "$SLOT" --token "$TOKEN"
 rc=$?
 flock -u 9
