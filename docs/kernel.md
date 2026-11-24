@@ -62,6 +62,19 @@ set the source, so the build gets it as an input. The firmware for Wi-Fi and
 Bluetooth is not in the initramfs. The service `uc-pxx-firmware` copies it
 from the unit. See [rootfs.md](rootfs.md).
 
+A kernel whose config fragment sets `CONFIG_EXTRA_FIRMWARE` builds those
+firmware files into the Image (a USB-C DisplayPort build names
+`rockchip/dptx.bin`, so DP works also in a RAM boot). The fragment does not
+name a firmware folder. `ci/build-kernel.sh` gets each file and its licence
+text from linux-firmware at a pinned tag, checks each sha256 against the
+pins in the script, puts them into `<build>/firmware` and sets
+`CONFIG_EXTRA_FIRMWARE_DIR` to that folder, relative to the source. A file
+with no pin, or with another sha256, stops the build. The output then also
+holds `firmware.txt` (file, tag, sha256, licence) and the licence file (for
+`dptx.bin`: `LICENCE.rockchip`). A package or a release that holds the Image
+must hold that licence text too. `FIRMWARE_DIR` gives a local copy of the
+linux-firmware tree for a build with no network.
+
 ## Build
 
 Build on a build host and never on the workstation.
@@ -75,7 +88,8 @@ Build on a build host and never on the workstation.
    the paths of the build host out of it.
 3. The script writes `Image`, `rk3399-crestron-ucp10.dtb`,
    `rk3399-crestron-ucp8.dtb`, `kernel.release`, `kernel.commit` and
-   `sha256sums.txt` to the output folder.
+   `sha256sums.txt` to the output folder (and `firmware.txt` and the
+   licence file when firmware is built in, above).
 4. For each model, run `kernel/mkimage.sh` with the same Image, the device
    tree of that model, a resource for U-Boot and a build token. It writes the
    boot image of that model.

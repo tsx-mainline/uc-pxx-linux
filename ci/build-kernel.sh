@@ -13,7 +13,8 @@
 #   Image (not compressed, with the initramfs built in), the device trees
 #   rk3399-crestron-ucp10.dtb and rk3399-crestron-ucp8.dtb, kernel.release,
 #   kernel.commit, modules-<release>.tar.gz (only when the kernel has
-#   modules), sha256sums.txt
+#   modules), sha256sums.txt; and, when the config builds firmware into the
+#   Image, firmware.txt and the licence file of that firmware
 # kernel/mkimage.sh makes the boot image from Image and one device tree. The
 # device tree belongs to the model, so make one boot image for each model.
 #
@@ -25,12 +26,27 @@
 # machine out of the Image. The kernel compresses the archive with xz, so FILE
 # must not be compressed.
 #
+# Firmware in the Image: when the merged config names files in
+# CONFIG_EXTRA_FIRMWARE (the stable branch names rockchip/dptx.bin for the
+# USB-C DisplayPort output), the script gets each file and its licence text
+# from linux-firmware at the tag LINUX_FIRMWARE_TAG below, checks the sha256
+# of each against the pins below, puts them into <build>/firmware and sets
+# CONFIG_EXTRA_FIRMWARE_DIR to that folder as a path relative to the source
+# (the Image holds its config, so no path of the build host gets into it). A
+# file that has no pin stops the build. The licence text goes to the output
+# (LICENCE.<name>, and firmware.txt lists file, tag, sha256 and licence): a
+# package or a release asset that holds the Image must hold that text too.
+# The config fragment does not set CONFIG_EXTRA_FIRMWARE_DIR.
+#
 # Host packages: gcc-aarch64-linux-gnu, make, bc, bison, flex, libssl-dev,
-# libelf-dev, kmod, zstd, xz-utils, git.
+# libelf-dev, kmod, zstd, xz-utils, git, curl (only to get firmware).
 # Env: CROSS_COMPILE (default aarch64-linux-gnu-), KERNEL_REPO, DTB_NAMES (the
 # device trees to build, separated by spaces), KBUILD_BUILD_TIMESTAMP (default:
 # the commit time of the pinned revision, so the version banner and the Image
-# do not depend on the build time).
+# do not depend on the build time), LINUX_FIRMWARE_URL (default the plain
+# file view of linux-firmware on git.kernel.org), FIRMWARE_DIR (a local copy
+# of the linux-firmware tree for a build with no network: the script takes
+# the files from there and checks the same sha256 pins).
 #
 # A reproducible build: the release is always <version>-g<12 digits of the
 # pin> (the script stops when the checkout would give another name, for
@@ -42,7 +58,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 FLAVOR= SRC= OUT= INITRAMFS= JOBS=$(nproc)
-usage() { sed -n '2,30p' "$0" >&2; exit 2; }
+usage() { sed -n '2,57p' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
 	case $1 in
 	--flavor) FLAVOR=${2:?}; shift;;
@@ -102,6 +118,43 @@ cp "$INITRAMFS" "$BUILD/initramfs.cpio"
 "$SRC/scripts/config" --file "$BUILD/.config" --set-str INITRAMFS_SOURCE initramfs.cpio \
 	-e RD_XZ -e INITRAMFS_COMPRESSION_XZ
 $M -s olddefconfig
+
+# Firmware that the config builds into the Image (see the head of this file).
+# The pins: one line per file, "PATH SHA256 LICENCE" (LICENCE "-" for a
+# licence file itself).
+LINUX_FIRMWARE_TAG=20261019
+LINUX_FIRMWARE_URL=${LINUX_FIRMWARE_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain}
+FW_PINS='rockchip/dptx.bin 203c5f061fb5075e4ca5398f8becc74e7cc450b494af857da5400788a7eae20b LICENSES/LICENCE.rockchip
+LICENSES/LICENCE.rockchip 7fb58459645a17bc8bbcf39f3e112fad7404f804027279b6c3a7f13401e5f380 -'
+fw_pin() { printf '%s\n' "$FW_PINS" | awk -v f="$1" -v n="$2" '$1 == f { print $n }'; }
+fw_get() {
+	want=$(fw_pin "$1" 2)
+	[ -n "$want" ] || { echo "build-kernel: CONFIG_EXTRA_FIRMWARE names $1, which has no pin in this script" >&2; exit 1; }
+	dst=$BUILD/firmware/$1
+	mkdir -p "$(dirname "$dst")"
+	if [ -n "${FIRMWARE_DIR:-}" ]; then
+		cp "$FIRMWARE_DIR/$1" "$dst"
+	else
+		curl -fsSL --retry 3 -o "$dst" "$LINUX_FIRMWARE_URL/$1?h=$LINUX_FIRMWARE_TAG"
+	fi
+	got=$(sha256sum < "$dst" | cut -c1-64)
+	[ "$got" = "$want" ] || { echo "build-kernel: $1 has sha256 $got, not the pin $want" >&2; exit 1; }
+	echo "firmware: $1 sha256 $got (linux-firmware $LINUX_FIRMWARE_TAG)"
+}
+EXTRA_FW=$(sed -n 's/^CONFIG_EXTRA_FIRMWARE="\(.*\)"$/\1/p' "$BUILD/.config")
+FW_LICENCES=
+if [ -n "$EXTRA_FW" ]; then
+	echo "== firmware in the Image: $EXTRA_FW"
+	for f in $EXTRA_FW; do
+		lic=$(fw_pin "$f" 3)
+		case $lic in ""|-) echo "build-kernel: $f has no licence file in the pins" >&2; exit 1;; esac
+		fw_get "$f"
+		case " $FW_LICENCES " in *" $lic "*) ;; *) fw_get "$lic"; FW_LICENCES="$FW_LICENCES $lic";; esac
+	done
+	"$SRC/scripts/config" --file "$BUILD/.config" --set-str EXTRA_FIRMWARE_DIR \
+		"$(realpath --relative-to="$SRC" "$BUILD/firmware")"
+	$M -s olddefconfig
+fi
 WANT_KREL="$($M -s kernelversion)-g$(printf '%s' "$REV" | cut -c1-12)"
 GOT_KREL=$($M -s kernelrelease)
 [ "$GOT_KREL" = "$WANT_KREL" ] || {
@@ -144,8 +197,22 @@ echo "$REV" > "$OUT/kernel.commit"
 	echo "initramfs_sha256=$(sha256sum < "$INITRAMFS" | cut -c1-64)"
 	echo "cc=$("${CROSS}gcc" --version | head -n 1)"
 	echo "ld=$("${CROSS}ld" -v | head -n 1)"
+	for f in $EXTRA_FW; do
+		echo "extra_firmware=$f linux-firmware $LINUX_FIRMWARE_TAG sha256 $(fw_pin "$f" 2)"
+	done
 } > "$OUT/build-info.txt"
 FILES="Image $DTBS kernel.release kernel.commit build-info.txt"
+if [ -n "$EXTRA_FW" ]; then
+	for f in $EXTRA_FW; do
+		lic=$(fw_pin "$f" 3)
+		echo "$f linux-firmware $LINUX_FIRMWARE_TAG sha256 $(fw_pin "$f" 2) licence $(basename "$lic")"
+	done > "$OUT/firmware.txt"
+	FILES="$FILES firmware.txt"
+	for lic in $FW_LICENCES; do
+		cp "$BUILD/firmware/$lic" "$OUT/$(basename "$lic")"
+		FILES="$FILES $(basename "$lic")"
+	done
+fi
 if [ "$MODULES" = yes ]; then
 	(cd "$W/mods" && find lib -exec touch -h -d "@$SDE" {} + &&
 		tar --sort=name --mtime="@$SDE" --owner=0 --group=0 --numeric-owner -cf - lib | gzip -n -6 > "$OUT/modules-$KREL.tar.gz")
